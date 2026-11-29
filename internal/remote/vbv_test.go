@@ -75,3 +75,36 @@ func TestCandidatesKeepFullRateBuffer(t *testing.T) {
 		t.Error("no candidate with a rate buffer was checked")
 	}
 }
+
+// TestNVENCUsesQualityTargetForSparseFrames: WGC sends a frame only when the screen changes, so
+// NVENC above economy runs constant-quality VBR with a high peak (a lone frame after a change
+// gets the bits it needs); economy keeps strict CBR for congested networks.
+func TestNVENCUsesQualityTargetForSparseFrames(t *testing.T) {
+	if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("candidate list differs on this OS")
+	}
+	for _, codec := range []string{"h264", "hevc"} {
+		for q, wantCQ := range map[int]string{65: "", 82: "26", 90: "23", 95: "20"} {
+			found := false
+			for _, c := range videoEncoderCandidates(codec, 60, 1920, 1080, 1920, 1080, q, true) {
+				if !strings.Contains(strings.Join(c.args, " "), "_nvenc") {
+					continue
+				}
+				found = true
+				args := " " + strings.Join(c.args, " ") + " "
+				if wantCQ == "" {
+					if !strings.Contains(args, " -rc cbr ") || strings.Contains(args, " -cq ") {
+						t.Errorf("%s q%d %s: economy must stay CBR: %s", codec, q, c.name, args)
+					}
+					continue
+				}
+				if !strings.Contains(args, " -rc vbr -cq "+wantCQ+" ") {
+					t.Errorf("%s q%d %s: want VBR with -cq %s: %s", codec, q, c.name, wantCQ, args)
+				}
+			}
+			if !found {
+				t.Errorf("%s q%d: no NVENC candidate", codec, q)
+			}
+		}
+	}
+}

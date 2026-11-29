@@ -870,6 +870,22 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 	}
 	hevcBufSize := hevcMaxRate
 
+	// NVENC rate control. WGC hands over a frame only when the screen changes, but NVENC budgets
+	// bits per frame from the nominal frame rate and caps one frame near 3x (maxrate / fps). With
+	// CBR a frame that arrives alone after a change (a window opened or moved, then nothing) got
+	// about 11 KB at 1080p and stayed a smeared mosaic with ghosts of the old picture until the
+	// next change; the stream showed "1 FPS · 11 KB/s". Constant-quality VBR with a high peak lets
+	// that frame take what it needs (60-110 KB), and the quality target keeps motion near the
+	// level's bitrate (measured on a scrolling photo-like desktop: game level 7.5 Mbps for HEVC,
+	// sharper than CBR also in motion). Economy keeps strict CBR: it is the level Auto Bitrate
+	// steps down to when the network is congested.
+	nvRC := []string{"-rc", "cbr", "-b:v", targetBitrate, "-maxrate", maxRate, "-bufsize", bufSize}
+	nvRCHEVC := []string{"-rc", "cbr", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-bufsize", hevcBufSize}
+	if nvCQ, nvPeak, nvPeakHEVC := nvencQualityTarget(quality); nvCQ != "" {
+		nvRC = []string{"-rc", "vbr", "-cq", nvCQ, "-b:v", targetBitrate, "-maxrate", nvPeak, "-bufsize", nvPeak}
+		nvRCHEVC = []string{"-rc", "vbr", "-cq", nvCQ, "-b:v", hevcBitrate, "-maxrate", nvPeakHEVC, "-bufsize", nvPeakHEVC}
+	}
+
 	needScale := outW != (srcW&^1) || outH != (srcH&^1)
 	nv12Filter := "format=nv12"
 	yuvFilter := "format=yuv420p"
@@ -985,11 +1001,10 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 				"-c:v", "hevc_d3d12va", "-async_depth", "1", "-rc_mode", "VBR",
 				"-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-g", gopStr, "-bf", "0",
 			}
-			hevcNVENCArgs := []string{
+			hevcNVENCArgs := append([]string{
 				"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull",
 				"-zerolatency", "1", "-rc-lookahead", "0", "-delay", "0", "-forced-idr", "1",
-				"-rc", "cbr", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-bufsize", hevcBufSize, "-g", gopStr, "-bf", "0",
-			}
+			}, append(append([]string{}, nvRCHEVC...), "-g", gopStr, "-bf", "0")...)
 			hevcAMFArgs := []string{
 				"-c:v", "hevc_amf", "-usage", "ultralowlatency", "-quality", "speed",
 				"-preanalysis", "0", "-vbaq", "0",
@@ -1053,11 +1068,10 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 			"-preanalysis", "0", "-vbaq", "0",
 			"-rc", "cbr", "-b:v", targetBitrate, "-maxrate", maxRate, "-bufsize", bufSize, "-g", gopStr, "-bf", "0",
 		}
-		nvencArgs := []string{
+		nvencArgs := append([]string{
 			"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline",
 			"-zerolatency", "1", "-rc-lookahead", "0", "-delay", "0", "-forced-idr", "1",
-			"-rc", "cbr", "-b:v", targetBitrate, "-maxrate", maxRate, "-bufsize", bufSize, "-g", gopStr, "-bf", "0",
-		}
+		}, append(append([]string{}, nvRC...), "-g", gopStr, "-bf", "0")...)
 		x264Args := []string{
 			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline",
 			"-x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0",
@@ -1153,7 +1167,8 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 				args: makeUnix(nv12Filter, []string{"-c:v", "hevc_videotoolbox", "-realtime", "true", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-g", gopStr, "-bf", "0"}),
 			})
 		} else {
-			nvenc := []string{"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-forced-idr", "1", "-rc", "cbr", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-bufsize", hevcBufSize, "-g", gopStr, "-bf", "0"}
+			nvenc := append([]string{"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-forced-idr", "1"},
+				append(append([]string{}, nvRCHEVC...), "-g", gopStr, "-bf", "0")...)
 			vaapi := []string{"-c:v", "hevc_vaapi", "-rc_mode", "VBR", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-g", gopStr, "-bf", "0"}
 			list = append(list, linuxGPUCandidates("H.265 ", makeUnix, inLowLatency, inputArgs, outFlags, nv12Filter, needScale, outW, outH, nvenc, vaapi)...)
 		}
@@ -1166,7 +1181,8 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 			args: makeUnix(nv12Filter, []string{"-c:v", "h264_videotoolbox", "-realtime", "true", "-profile:v", "baseline", "-b:v", targetBitrate, "-maxrate", maxRate, "-g", gopStr, "-bf", "0"}),
 		})
 	} else {
-		nvenc := []string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-zerolatency", "1", "-forced-idr", "1", "-rc", "cbr", "-b:v", targetBitrate, "-maxrate", maxRate, "-bufsize", bufSize, "-g", gopStr, "-bf", "0"}
+		nvenc := append([]string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-zerolatency", "1", "-forced-idr", "1"},
+			append(append([]string{}, nvRC...), "-g", gopStr, "-bf", "0")...)
 		vaapi := []string{"-c:v", "h264_vaapi", "-profile:v", "constrained_baseline", "-rc_mode", "CBR", "-b:v", targetBitrate, "-maxrate", maxRate, "-g", gopStr, "-bf", "0"}
 		list = append(list, linuxGPUCandidates("", makeUnix, inLowLatency, inputArgs, outFlags, nv12Filter, needScale, outW, outH, nvenc, vaapi)...)
 	}
@@ -1175,6 +1191,22 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 		args: makeUnix(yuvFilter, []string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0", "-crf", cqStr, "-maxrate", maxRate, "-bufsize", bufSize, "-g", gopStr, "-bf", "0"}),
 	})
 	return withSource(list)
+}
+
+// nvencQualityTarget is the NVENC constant-quality target and peak rates (H.264, HEVC) for a
+// quality level, or cq "" for strict CBR (economy). Values were picked from decoded frames on a
+// T1000: sparse frames reach PSNR 30-32 dB instead of 22-26, and motion stays near the level.
+func nvencQualityTarget(quality int) (cq, peak, peakHEVC string) {
+	switch {
+	case quality > 0 && quality <= 68:
+		return "", "", ""
+	case quality >= 93:
+		return "20", "40M", "40M"
+	case quality >= 88:
+		return "23", "24M", "20M"
+	default:
+		return "26", "12M", "12M"
+	}
 }
 
 // linuxGPUCandidates builds the Linux X11 GPU encoder candidates for NVENC and VAAPI.

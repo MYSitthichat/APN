@@ -2,7 +2,6 @@ package p2p
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/tls"
 	"errors"
 	"net"
@@ -41,16 +40,14 @@ const (
 	stealthQUICPort  = "443"
 	defaultQUICAddr  = ":" + defaultQUICPort
 	wsListenAnyEnv   = "APN_WS_LISTEN_ANY" // "1": old behaviour, WebSocket port on every interface
-	punchPacketBytes = 16
+	punchPacketBytes = knockBytes
 )
 
 // punchPacket is a hole-punch datagram: random bytes whose first byte is 0, which QUIC stacks
 // discard as "not a QUIC packet" (the fixed bit is unset), and which reads as noise to an observer.
+// It has the size of a knock (udpgate.go), so the two cannot be told apart on the wire.
 func punchPacket() []byte {
-	b := make([]byte, punchPacketBytes)
-	_, _ = rand.Read(b)
-	b[0] = 0
-	return b
+	return knockPacket("")
 }
 
 // wsListenAddr turns the configured WebSocket address into one bound to this machine only.

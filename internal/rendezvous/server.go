@@ -2,6 +2,8 @@ package rendezvous
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,6 +62,17 @@ type Options struct {
 	MaxAccounts   int
 	// SMTP sends password-reset codes. Left empty, a forgotten password cannot be reset by mail.
 	SMTP SMTPConfig
+
+	// SigningKey signs every answer (respsign.go). Nil generates a key for this run only; the
+	// rdv-server command keeps one in a file so clients can pin it.
+	SigningKey ed25519.PrivateKey
+
+	// Relay pairs a viewer and a host through this server when they cannot (or, in hide-IP
+	// mode, must not) connect directly (relay.go). MaxRelaySessions caps concurrent relayed
+	// sessions (default 64; negative disables the relay); MaxRelayPerHost caps them per host
+	// (default 4).
+	MaxRelaySessions int
+	MaxRelayPerHost  int
 }
 
 // PunchRequest is queued on a host entry when a caller looks up its 9-digit Device ID.
@@ -120,6 +133,7 @@ type Server struct {
 
 	limiter  *ipLimiter
 	accounts *accountStore // nil when accounts are disabled
+	relay    *relayHub
 	now      func() time.Time
 }
 
@@ -162,6 +176,13 @@ func NewServer(opts Options) *Server {
 	if opts.RatePerMin > 0 {
 		s.limiter = newIPLimiter(opts.RatePerMin, opts.RateBurst)
 	}
+	if s.opts.SigningKey == nil {
+		_, k, err := ed25519.GenerateKey(rand.Reader)
+		if err == nil {
+			s.opts.SigningKey = k
+		}
+	}
+	s.relay = newRelayHub(opts.MaxRelaySessions, opts.MaxRelayPerHost)
 	for i := range s.shards {
 		s.shards[i].entries = make(map[string]*Entry, 64)
 		s.shards[i].bindings = make(map[string]*binding, 64)
@@ -214,6 +235,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rendezvous/unregister", s.handleUnregister)
 	mux.HandleFunc("POST /api/rendezvous/presence", s.handlePresence)
 	mux.HandleFunc("/api/rendezvous/lookup/", s.handleLookup)
+	s.relayRoutes(mux)
 	s.accountRoutes(mux)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -224,15 +246,16 @@ func (s *Server) Handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("APN Self-Hosted Rendezvous Directory Ready"))
 	})
+	signed := signAnswers(s.opts.SigningKey, mux)
 	if s.limiter == nil {
-		return mux
+		return signed
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/healthz" && !s.limiter.allow(clientIP(r), s.now()) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": "too many requests"})
 			return
 		}
-		mux.ServeHTTP(w, r)
+		signed.ServeHTTP(w, r)
 	})
 }
 

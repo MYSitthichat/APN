@@ -478,6 +478,12 @@ func runPeer(args []string, logger *slog.Logger) error {
 			// Raise the open APN window (like AnyDesk); open one only if no page is showing.
 			tray.PopupAppWindow(popupURL, !webui.ApprovalPageActive(4*time.Second))
 		})
+		// Signs of interception bring the window up; the page shows what happened.
+		node.SetOnSecurityAlert(func(e p2p.SecurityEvent) {
+			if e.Interception() {
+				tray.PopupAppWindow(popupURL, false)
+			}
+		})
 	}
 
 	// Running this long means a just-installed update works: drop the kept previous version.
@@ -799,6 +805,10 @@ func runRdvServer(args []string, logger *slog.Logger) error {
 	smtpUser := fs.String("smtp-user", os.Getenv("APN_SMTP_USER"), "SMTP sign-in name; the password is read from env APN_SMTP_PASSWORD (env APN_SMTP_USER)")
 	smtpFrom := fs.String("smtp-from", os.Getenv("APN_SMTP_FROM"), "From address of reset mail; defaults to -smtp-user (env APN_SMTP_FROM)")
 	smtpTest := fs.String("smtp-test", "", "Send a test mail to this address with the SMTP settings, then exit")
+	signingKey := fs.String("signing-key", "", "File holding the Ed25519 key that signs every answer, created on first start (default: \"rdv-signing.key\" next to the snapshot)")
+	printKey := fs.Bool("print-signing-key", false, "Print the public signing key (to build into releases with -RendezvousKey) and exit")
+	maxRelay := fs.Int("max-relay", 64, "Maximum concurrent sessions relayed through this server (negative disables the relay)")
+	maxRelayPerHost := fs.Int("max-relay-per-host", 4, "Maximum concurrent relayed sessions per host")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -827,6 +837,24 @@ func runRdvServer(args []string, logger *slog.Logger) error {
 		accDir = filepath.Join(filepath.Dir(*snapshot), "accounts")
 	}
 
+	keyPath := strings.TrimSpace(*signingKey)
+	if keyPath == "" {
+		dir := "."
+		if *snapshot != "" {
+			dir = filepath.Dir(*snapshot)
+		}
+		keyPath = filepath.Join(dir, "rdv-signing.key")
+	}
+	key, err := rendezvous.LoadOrCreateSigningKey(keyPath)
+	if err != nil {
+		return fmt.Errorf("answer-signing key: %w", err)
+	}
+	if *printKey {
+		fmt.Println(rendezvous.PublicKeyString(key))
+		return nil
+	}
+	logger.Info("answers are signed", "key_file", keyPath, "public_key", rendezvous.PublicKeyString(key))
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -844,6 +872,10 @@ func runRdvServer(args []string, logger *slog.Logger) error {
 		AccountSignup: *accountSignup,
 		MaxAccounts:   *maxAccounts,
 		SMTP:          smtpCfg,
+
+		SigningKey:       key,
+		MaxRelaySessions: *maxRelay,
+		MaxRelayPerHost:  *maxRelayPerHost,
 	})
 	return srv.Run(ctx)
 }

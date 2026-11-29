@@ -98,6 +98,13 @@ type PeerConfig struct {
 	// HideFromLAN stops announcing this machine (ID, name, ports) on the local network. It still
 	// sees other machines' announcements.
 	HideFromLAN bool `json:"hide_from_lan,omitempty"`
+	// HideIP keeps this machine's IP address from the other side: no direct UDP with internet
+	// addresses, connections go through the rendezvous relay (and, as a host, also the 443 tunnel).
+	HideIP bool `json:"hide_ip,omitempty"`
+	// RendezvousKey is the rendezvous server's answer-signing key (base64 Ed25519), pinned on
+	// first use for RendezvousKeyURL when no key is built in (DefaultRendezvousKey).
+	RendezvousKey    string `json:"rendezvous_key,omitempty"`
+	RendezvousKeyURL string `json:"rendezvous_key_url,omitempty"`
 	AllowScreen           bool            `json:"allow_screen"`
 	AllowInput            bool            `json:"allow_input"`
 	AllowShell            bool            `json:"allow_shell"`
@@ -153,6 +160,7 @@ type KnownPeer struct {
 	OS            string `json:"os,omitempty"`
 	VPNIP         string `json:"vpn_ip,omitempty"`
 	Fingerprint   string `json:"fingerprint,omitempty"`
+	Version       string `json:"version,omitempty"` // APN version at the last connection (downgrade protection)
 	QUICAddr      string `json:"quic_addr,omitempty"`
 	WSURL         string `json:"ws_url,omitempty"`
 	SavedPassword string `json:"saved_password,omitempty"` // stored only in local 0600 peer.json; never exposed in API snapshots
@@ -167,6 +175,13 @@ type KnownPeer struct {
 //   -ldflags "-X relayvpn/internal/config.DefaultRendezvousURL=https://relayvpn-rdv.you.workers.dev"
 // so every machine connects across the Internet using ONLY the 9-digit ID + PIN (zero setup!).
 var DefaultRendezvousURL = ""
+
+// DefaultRendezvousKey is the base64 Ed25519 public key that DefaultRendezvousURL signs its
+// answers with (print it on the server with "APN rdv-server -print-signing-key"), embedded via:
+//   -ldflags "-X relayvpn/internal/config.DefaultRendezvousKey=<base64>"
+// With it, even the very first answer from the directory is checked. Without it the client
+// pins the key the server shows on first contact.
+var DefaultRendezvousKey = ""
 
 // DefaultPeerConfig creates a ready-to-run serverless P2P configuration saved in dir.
 func DefaultPeerConfig(dir string) (*PeerConfig, error) {

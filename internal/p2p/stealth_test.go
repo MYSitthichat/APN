@@ -107,12 +107,68 @@ func TestWebSocketPathOldHostStillWorks(t *testing.T) {
 	old := httptest.NewServer(mux)
 	defer old.Close()
 
-	info, err := viewer.dialWSPeer(ctx, "ws"+strings.TrimPrefix(old.URL, "http")+"/ws/peer", host.cfg.PairSecret, host.identity.Fingerprint, false)
+	oldURL := "ws" + strings.TrimPrefix(old.URL, "http") + "/ws/peer"
+
+	// Without the user's consent the password is not sent over the unencrypted path.
+	if _, err := viewer.dialWSPeer(ctx, oldURL, host.cfg.PairSecret, host.identity.Fingerprint, false); !IsLegacyConsentError(err) {
+		t.Fatalf("older host without consent: err = %v, want a consent request", err)
+	}
+
+	info, err := viewer.dialWSPeer(WithLegacyWSAllowed(ctx), oldURL, host.cfg.PairSecret, host.identity.Fingerprint, false)
 	if err != nil {
 		t.Fatalf("connect to an older host: %v", err)
 	}
 	if !strings.Contains(info.Transport, "ไม่เข้ารหัส") {
 		t.Fatalf("an older host's connection must be labelled as not end-to-end encrypted, got %q", info.Transport)
+	}
+}
+
+// TestWebSocketDowngradeRefused: a host known to have the end-to-end endpoint (it ran
+// v1.3.41+ last time) is never reached the old way, even with consent: the 404 came from
+// someone in between. And new hosts refuse the old endpoint outright.
+func TestWebSocketDowngradeRefused(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	host := newStealthNode(t, ctx, "e2ehost")
+	viewer := newStealthNode(t, ctx, "viewer4")
+	viewer.mu.Lock()
+	viewer.cfg.KnownPeers = append(viewer.cfg.KnownPeers, config.KnownPeer{DeviceID: "111222333", Fingerprint: host.identity.Fingerprint, Version: "1.3.41"})
+	viewer.mu.Unlock()
+
+	// A "middlebox" that hides the E2E endpoint and forwards only the old one.
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /ws/peer", host.handleIncomingWS)
+	mitm := httptest.NewServer(mux)
+	defer mitm.Close()
+	_, err := viewer.dialWSPeer(WithLegacyWSAllowed(ctx), "ws"+strings.TrimPrefix(mitm.URL, "http")+"/ws/peer", host.cfg.PairSecret, host.identity.Fingerprint, false)
+	if err == nil || err.Error() != errE2EDowngrade.Error() {
+		t.Fatalf("downgrade of a known E2E host: err = %v, want the downgrade refusal", err)
+	}
+	if ev := viewer.SecurityEvents(5); len(ev) == 0 || ev[0].Kind != secEventDowngrade {
+		t.Fatalf("downgrade not logged: %+v", ev)
+	}
+
+	resp, err := http.Get("http://" + host.wsAddrStr + "/ws/peer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUpgradeRequired {
+		t.Fatalf("new host's old endpoint answered %d, want 426", resp.StatusCode)
+	}
+}
+
+func TestVersionAtLeast(t *testing.T) {
+	for _, c := range []struct {
+		v, min string
+		want   bool
+	}{
+		{"1.3.41", "1.3.41", true}, {"v1.3.42", "1.3.41", true}, {"1.4.0", "1.3.41", true},
+		{"1.3.40", "1.3.41", false}, {"", "1.3.41", false}, {"dev", "1.3.41", false}, {"1.3.41-beta", "1.3.41", true},
+	} {
+		if got := versionAtLeast(c.v, c.min); got != c.want {
+			t.Errorf("versionAtLeast(%q, %q) = %v", c.v, c.min, got)
+		}
 	}
 }
 

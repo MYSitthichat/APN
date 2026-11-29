@@ -180,6 +180,10 @@ func prune(ts []time.Time, cut time.Time) []time.Time {
 // authKey is the rate-limit key for a remote address: the IP (an IPv6 address is reduced to its
 // /64, since one client usually controls a whole /64).
 func authKey(remoteAddr string) string {
+	// A relayed viewer is identified by the relay's keyed hash of its address.
+	if strings.HasPrefix(remoteAddr, relayRemotePrefix) {
+		return remoteAddr
+	}
 	host := remoteAddr
 	if h, _, err := net.SplitHostPort(remoteAddr); err == nil {
 		host = h

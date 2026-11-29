@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/rand"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -218,6 +217,13 @@ type NodeSnapshot struct {
 	HasPermanentPassword bool                       `json:"has_permanent_password"`
 	RequireApproval      bool                       `json:"require_approval"`
 	HideFromLAN          bool                       `json:"hide_from_lan"`
+	HideIP               bool                       `json:"hide_ip"`
+	RelayReady           bool                       `json:"relay_ready"`
+	RelayStatus          string                     `json:"relay_status,omitempty"`
+	RendezvousSigning    string                     `json:"rendezvous_signing,omitempty"`
+	QUICSilent           bool                       `json:"quic_silent"`
+	QUICDropped          uint64                     `json:"quic_dropped"`
+	SecurityEvents       []SecurityEvent            `json:"security_events"`
 	RendezvousURL        string                     `json:"rendezvous_url,omitempty"`
 	RendezvousStatus     string                     `json:"rendezvous_status,omitempty"`
 	PeerID               string                     `json:"peer_id"`
@@ -301,13 +307,18 @@ type Node struct {
 	accountStatMu sync.Mutex
 	accountStat   accountRuntime
 
-	rdvClient *http.Client
-	rootCtx   context.Context
-	seq       atomic.Uint64
-	tunSeq    atomic.Uint64
-	appSeq    atomic.Uint64
-	totalSent atomic.Int64
-	totalRecv atomic.Int64
+	rdvClient   *http.Client
+	relayClient *http.Client  // relay WebSockets; nil uses newSecureTransport (tests set it)
+	rdvSig      *rdvSignState // rendezvous answer signatures (rdvverify.go)
+	secLog      securityLog   // access and security log (secevents.go)
+	gate        *udpGate      // silent UDP port (udpgate.go)
+	relay       relayHostState
+	rootCtx     context.Context
+	seq         atomic.Uint64
+	tunSeq      atomic.Uint64
+	appSeq      atomic.Uint64
+	totalSent   atomic.Int64
+	totalRecv   atomic.Int64
 }
 
 // NewNode constructs a new Unified P2P Node.
@@ -371,13 +382,11 @@ func NewNode(cfg *config.PeerConfig, logger *slog.Logger) (*Node, error) {
 		sessions:      make(map[string]*liveSession),
 		tunnels:       make(map[string]*managedTunnel),
 		accountKick:   make(chan struct{}, 1),
-		rdvClient: &http.Client{
-			Timeout: 10 * time.Second,
-			Transport: &http.Transport{
-				DialContext:     resilientDialContext,
-				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13},
-			},
-		},
+	}
+	node.rdvSig = newRDVSignState(node)
+	node.rdvClient = &http.Client{
+		Timeout:   10 * time.Second,
+		Transport: &rdvVerifyTransport{base: newSecureTransport(), st: node.rdvSig},
 	}
 	node.vpnMgr = vpn.NewManager(vpnIP, node.routeOutboundIPPacket, logger)
 	node.depsMgr = bootstrap.NewManager(logger)
@@ -488,12 +497,19 @@ func (n *Node) SetConfigPath(path string) {
 	n.mu.Lock()
 	n.configPath = path
 	n.mu.Unlock()
+	n.secLog.load(securityEventsPath(path))
 }
 
 // SetRendezvousHTTPClient overrides the HTTP client used for Rendezvous API calls (useful for private CA tests).
 func (n *Node) SetRendezvousHTTPClient(hc *http.Client) {
+	base := hc.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	wrapped := *hc
+	wrapped.Transport = &rdvVerifyTransport{base: base, st: n.rdvSig}
 	n.mu.Lock()
-	n.rdvClient = hc
+	n.rdvClient = &wrapped
 	n.mu.Unlock()
 }
 
@@ -538,7 +554,8 @@ func (n *Node) StartAsync(ctx context.Context) error {
 		}
 	}
 
-	n.quicTr = &quic.Transport{Conn: udpConn}
+	n.gate = newUDPGate(udpConn, n.identity.Fingerprint, n.hideIPEnabled)
+	n.quicTr = &quic.Transport{Conn: n.gate}
 	n.quicAddrStr = udpConn.LocalAddr().String()
 	if ua, ok := udpConn.LocalAddr().(*net.UDPAddr); ok {
 		n.quicPort = ua.Port
@@ -565,7 +582,9 @@ func (n *Node) StartAsync(ctx context.Context) error {
 			n.wsPort = ta.Port
 		}
 		mux := http.NewServeMux()
-		mux.HandleFunc("GET /ws/peer", n.handleIncomingWS)
+		// The old endpoint ran the session with no encryption of its own behind the tunnel; it is
+		// refused so that nothing on the way can read a password sent to this machine.
+		mux.HandleFunc("GET /ws/peer", refuseLegacyWS)
 		mux.HandleFunc("GET "+wsE2EPath, n.handleIncomingWSE2E)
 		mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
@@ -605,6 +624,7 @@ func (n *Node) StartAsync(ctx context.Context) error {
 	go ensurePeerFirewallRules(n.quicPort, 0)
 
 	go n.rendezvousSyncLoop(ctx)
+	go n.relayHostLoop(ctx)
 	go n.presenceLoop(ctx)
 	go n.accountLoop(ctx)
 	go func() {
@@ -958,7 +978,11 @@ func (n *Node) registerWithRendezvous(ctx context.Context) {
 	}
 	n.mu.Unlock()
 
-	// Send reciprocal UDP hole-punch probes to any waiting callers!
+	// Send reciprocal UDP hole-punch probes to any waiting callers (never in hide-IP mode:
+	// the packets would show this machine's address to the caller).
+	if n.hideIPEnabled() {
+		result.PunchRequests = nil
+	}
 	for _, pr := range result.PunchRequests {
 		for _, addrStr := range pr.UDPAddrs {
 			if ua, err := net.ResolveUDPAddr("udp", addrStr); err == nil && n.quicTr != nil {
@@ -1100,6 +1124,9 @@ func (n *Node) RefreshSTUN(ctx context.Context) (string, error) {
 	if n.quicTr == nil {
 		return "", errors.New("node not started")
 	}
+	if n.hideIPEnabled() {
+		return "", errors.New("ซ่อน IP อยู่: ไม่ตรวจที่อยู่สาธารณะ")
+	}
 	addr, err := DiscoverPublicAddr(ctx, n.quicTr, n.cfg.STUNServers)
 	n.mu.Lock()
 	if err != nil {
@@ -1143,6 +1170,10 @@ func (n *Node) SetPublicWSURL(rawURL string) {
 }
 
 func (n *Node) candidateUDPAddrs() []string {
+	// Hide-IP mode: this machine's addresses are not handed to anyone.
+	if n.hideIPEnabled() {
+		return nil
+	}
 	// If bound to a specific local IP (e.g., 127.0.0.1 in local tests), advertise that exact address.
 	if host, _, err := net.SplitHostPort(n.quicAddrStr); err == nil {
 		if ip := net.ParseIP(host); ip != nil && !ip.IsUnspecified() {
@@ -1762,6 +1793,12 @@ func (n *Node) ConnectByID(ctx context.Context, rawID, password string) (PeerInf
 		}
 	}
 	n.mu.RUnlock()
+	if known != nil && n.hideIPEnabled() {
+		if !localishHostPort(known.QUICAddr) {
+			known.QUICAddr = ""
+		}
+		known.WSURL = ""
+	}
 	if known != nil {
 		if known.QUICAddr != "" {
 			info, err := n.dialQUICPeer(ctx, known.QUICAddr, known.Fingerprint, password)
@@ -1798,9 +1835,12 @@ func (n *Node) pinnedFingerprint(devID, advertised string) string {
 	defer n.mu.RUnlock()
 	for _, kp := range n.cfg.KnownPeers {
 		if NormalizeDeviceID(kp.DeviceID) == devID && kp.Fingerprint != "" {
-			if !strings.EqualFold(kp.Fingerprint, advertised) {
+			if advertised != "" && !strings.EqualFold(kp.Fingerprint, advertised) {
 				n.logger.Warn("advertised fingerprint differs from the remembered device; pinning the remembered one",
 					"device_id", devID, "remembered", kp.Fingerprint, "advertised", advertised)
+				name, remembered := kp.Name, kp.Fingerprint
+				go n.recordSecurityEvent(SecurityEvent{Kind: secEventFingerprint, DeviceID: devID, Name: name,
+					Fingerprint: advertised, Detail: "remembered " + remembered})
 			}
 			return kp.Fingerprint
 		}
@@ -1863,8 +1903,13 @@ func (n *Node) connectViaRendezvous(ctx context.Context, rdvURL string, hc *http
 		if !strings.EqualFold(pinnedFP, lookup.Entry.Fingerprint) {
 			errs = append(errs, "ลายนิ้วมือ (fingerprint) ของเครื่องปลายทางไม่ตรงกับที่เคยเชื่อมต่อ — ถ้าเครื่องนั้นเพิ่งติดตั้งใหม่ ให้ลบออกจากประวัติแล้วเชื่อมต่อใหม่")
 		}
-		if len(lookup.Entry.UDPAddrs) > 0 {
-			if info, err := n.raceQUICAddrs(ctx, lookup.Entry.UDPAddrs, pinnedFP, password); err == nil {
+		hide := n.hideIPEnabled()
+		udpAddrs := lookup.Entry.UDPAddrs
+		if hide {
+			udpAddrs = localishOnly(udpAddrs)
+		}
+		if len(udpAddrs) > 0 {
+			if info, err := n.raceQUICAddrs(ctx, udpAddrs, pinnedFP, password); err == nil {
 				return info, nil
 			} else if isPeerRejected(err) {
 				return PeerInfo{}, err
@@ -1872,7 +1917,9 @@ func (n *Node) connectViaRendezvous(ctx context.Context, rdvURL string, hc *http
 				errs = append(errs, err.Error())
 			}
 		}
-		if lookup.Entry.WSURL != "" {
+		// The host's 443 tunnel shows the viewer's address to the host (Cloudflare passes it on):
+		// in hide-IP mode only the relay is used.
+		if lookup.Entry.WSURL != "" && !hide {
 			info, err := n.dialWSPeer(ctx, lookup.Entry.WSURL, password, pinnedFP, true)
 			if err == nil {
 				return info, nil
@@ -1918,6 +1965,15 @@ func (n *Node) connectViaRendezvous(ctx context.Context, rdvURL string, hc *http
 				errs = append(errs, fmt.Sprintf("ws(%s): %v", lookup.Entry.WSURL, err))
 			}
 		}
+		// Last: through the rendezvous server's relay (works behind any NAT or firewall that
+		// lets HTTPS out; end-to-end encrypted, pinned to the host certificate).
+		if info, err := n.dialRelayPeer(ctx, rdvURL, devID, password, pinnedFP, !hide); err == nil {
+			return info, nil
+		} else if isPeerRejected(err) {
+			return PeerInfo{}, err
+		} else {
+			errs = append(errs, "relay: "+err.Error())
+		}
 		return PeerInfo{}, fmt.Errorf("พบเครื่อง %s แต่เชื่อมต่อไม่สำเร็จ: %s", FormatDeviceID(devID), strings.Join(errs, "; "))
 	}
 }
@@ -1931,6 +1987,10 @@ func (n *Node) ConnectByTicket(ctx context.Context, ticketStr string) (PeerInfo,
 	}
 	if ticket.PeerID == n.cfg.PeerID {
 		return PeerInfo{}, errors.New("ไม่สามารถเชื่อมต่อเข้าเครื่องตัวเองได้")
+	}
+	if n.hideIPEnabled() {
+		ticket.UDPAddrs = localishOnly(ticket.UDPAddrs)
+		ticket.WSURL = ""
 	}
 
 	var errs []string
@@ -2053,6 +2113,12 @@ func (n *Node) ConnectDirect(ctx context.Context, target, pairSecret, expectedFi
 	}
 
 	quicAddr, wsFallback := normalizeDirectTarget(target)
+	if n.hideIPEnabled() && !localishHostPort(quicAddr) {
+		return PeerInfo{}, errors.New("ปิด 'ซ่อน IP' ก่อนจึงจะต่อตรงไปยัง IP สาธารณะได้ (การต่อตรงทำให้ปลายทางเห็น IP ของเครื่องนี้) หรือเชื่อมต่อด้วยรหัสเครื่อง 9 หลักแทน ซึ่งจะผ่านตัวกลาง")
+	}
+	if expectedFingerprint == "" {
+		ctx = withKnockFingerprint(ctx, n.knownFingerprintForAddr(quicAddr))
+	}
 	dialTimeout := 6 * time.Second
 	if wsFallback != "" {
 		dialTimeout = 3500 * time.Millisecond
@@ -2101,8 +2167,15 @@ func (n *Node) dialQUICSession(ctx context.Context, addrStr, expectedFP string, 
 		return nil, err
 	}
 
+	knockFP := expectedFP
+	if knockFP == "" {
+		knockFP = knockFingerprintFrom(ctx)
+	}
+	// Knock first: the host's UDP port stays silent to addresses that cannot prove they know its
+	// certificate fingerprint (udpgate.go). Keep knocking while the handshake runs, in case
+	// the first knocks were lost.
 	for i := 0; i < 3; i++ {
-		_, _ = n.quicTr.WriteTo(punchPacket(), udpAddr)
+		_, _ = n.quicTr.WriteTo(knockPacket(knockFP), udpAddr)
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -2112,6 +2185,22 @@ func (n *Node) dialQUICSession(ctx context.Context, addrStr, expectedFP string, 
 
 	dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
+	knockDone := make(chan struct{})
+	defer close(knockDone)
+	go func() {
+		t := time.NewTicker(350 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-knockDone:
+				return
+			case <-dialCtx.Done():
+				return
+			case <-t.C:
+				_, _ = n.quicTr.WriteTo(knockPacket(knockFP), udpAddr)
+			}
+		}
+	}()
 
 	conn, err := n.quicTr.Dial(dialCtx, udpAddr, n.identity.ClientTLSConfig(expectedFP), defaultQUICConfig())
 	if err != nil && isALPNMismatch(err) && ctx.Err() == nil {
@@ -2138,8 +2227,17 @@ func (n *Node) dialWSPeer(ctx context.Context, wsURL, pairSecret, expectedFP str
 		if !errors.Is(err, errNoE2EEndpoint) {
 			return info, err
 		}
-		n.logger.Warn("peer has no end-to-end WebSocket endpoint (older APN): connecting without end-to-end encryption", "url", wsURL)
+		// A host we know serves the end-to-end endpoint: the 404 came from someone in between.
+		if n.knownE2ECapable(expectedFP) {
+			n.logger.Warn("end-to-end WebSocket endpoint missing on a host that has it: refusing the downgrade", "url", wsURL)
+			n.recordSecurityEvent(SecurityEvent{Kind: secEventDowngrade, Fingerprint: expectedFP, Detail: wsURL})
+			return PeerInfo{}, errE2EDowngrade
+		}
 	}
+	if !legacyWSAllowed(ctx) {
+		return PeerInfo{}, errLegacyNeedsConsent
+	}
+	n.logger.Warn("connecting without end-to-end encryption on the 443 path (older host, user agreed)", "url", wsURL)
 	return n.dialWSPeerMode(ctx, wsURL, pairSecret, expectedFP, false, tryQUICUpgrade)
 }
 
@@ -2147,13 +2245,7 @@ func (n *Node) dialWSPeerMode(ctx context.Context, wsURL, pairSecret, expectedFP
 	dialCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 
-	httpClient := &http.Client{
-		Transport: &http.Transport{
-			DialContext:       resilientDialContext,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS13},
-			ForceAttemptHTTP2: false,
-		},
-	}
+	httpClient := &http.Client{Transport: newSecureTransport()}
 
 	wsConn, resp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
 		HTTPClient:      httpClient,
@@ -2348,7 +2440,7 @@ func (n *Node) completeOutboundHandshake(ctx context.Context, sess MuxSession, p
 	// Simultaneous UDP hole-punch upgrade: when connected over Cloudflare WSS/443, the host just started
 	// punching back toward our STUN UDP addr at the exact same millisecond. Give direct QUIC/UDP 1.4s to
 	// punch through NAT so we get 10-20ms direct P2P with zero Cloudflare detour!
-	if tryQUICUpgrade && !strings.HasPrefix(sess.TransportName(), "QUIC") && len(resp.Peer.UDPAddrs) > 0 && n.quicTr != nil {
+	if tryQUICUpgrade && !n.hideIPEnabled() && !strings.HasPrefix(sess.TransportName(), "QUIC") && len(resp.Peer.UDPAddrs) > 0 && n.quicTr != nil {
 		upCtx, upCancel := context.WithTimeout(ctx, 1400*time.Millisecond)
 		defer upCancel()
 		if qInfo, err := n.raceQUICAddrs(upCtx, resp.Peer.UDPAddrs, resp.Peer.Fingerprint, pairSecret); err == nil {
@@ -2450,6 +2542,8 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 		// Let the reply reach the caller before tearing the session down.
 		time.AfterFunc(500*time.Millisecond, func() { _ = sess.Close() })
 		n.logger.Warn("p2p login refused: too many failed attempts", "remote", sess.RemoteAddr())
+		n.recordSecurityEvent(SecurityEvent{Kind: secEventLockedOut, DeviceID: hello.DeviceID, Name: hello.Name,
+			RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint, Detail: waitText(wait)})
 		return
 	}
 
@@ -2490,6 +2584,8 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 		_ = stream.Close()
 		_ = sess.Close()
 		n.logger.Warn("rejected p2p peer connection", "peer_id", hello.PeerID, "remote", sess.RemoteAddr())
+		n.recordSecurityEvent(SecurityEvent{Kind: secEventRefused, DeviceID: hello.DeviceID, Name: hello.Name,
+			RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint, Detail: errMsg})
 		return
 	}
 
@@ -2505,10 +2601,12 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 
 	// If incoming peer arrived over WSS/443, immediately punch UDP back toward its live STUN addrs
 	// so its simultaneous QUIC upgrade attempt punches through NAT in <300ms!
-	if !strings.HasPrefix(sess.TransportName(), "QUIC") && len(hello.UDPAddrs) > 0 && n.quicTr != nil {
+	if !strings.HasPrefix(sess.TransportName(), "QUIC") && len(hello.UDPAddrs) > 0 && n.quicTr != nil && !n.hideIPEnabled() {
 		go n.sendUDPPunches(hello.UDPAddrs, 2500*time.Millisecond)
 	}
 
+	n.recordSecurityEvent(SecurityEvent{Kind: secEventIncoming, DeviceID: hello.DeviceID, Name: hello.Name,
+		RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint})
 	n.registerPeer(sess, hello, false)
 }
 
@@ -2592,6 +2690,7 @@ func (n *Node) rememberPeerLocked(p *connectedPeer) {
 		OS:            p.osInfo,
 		VPNIP:         p.vpnIP,
 		Fingerprint:   p.fingerprint,
+		Version:       p.appVersion,
 		LastConnected: time.Now().UTC().Format(time.RFC3339),
 	}
 	if strings.HasPrefix(p.transport, "QUIC") && p.remoteAddr != "" {
@@ -3316,6 +3415,11 @@ func (n *Node) Snapshot() NodeSnapshot {
 
 	targets := make([]config.AllowedTarget, len(n.cfg.AllowedTargets))
 	copy(targets, n.cfg.AllowedTargets)
+	relayReady, relayStatus := n.RelayStatus()
+	var gateDropped uint64
+	if n.gate != nil {
+		gateDropped = n.gate.Dropped()
+	}
 
 	return NodeSnapshot{
 		DeviceID:             n.cfg.DeviceID,
@@ -3323,6 +3427,13 @@ func (n *Node) Snapshot() NodeSnapshot {
 		HasPermanentPassword: hasPerm,
 		RequireApproval:      reqApproval,
 		HideFromLAN:          n.cfg.HideFromLAN,
+		HideIP:               n.cfg.HideIP,
+		RelayReady:           relayReady,
+		RelayStatus:          relayStatus,
+		RendezvousSigning:    n.rdvSig.Status(),
+		QUICSilent:           n.gate != nil && !n.gate.open,
+		QUICDropped:          gateDropped,
+		SecurityEvents:       n.secLog.recent(40),
 		RendezvousURL:        rdvURL,
 		RendezvousStatus:     rdvStatus,
 		PeerID:               n.cfg.PeerID,

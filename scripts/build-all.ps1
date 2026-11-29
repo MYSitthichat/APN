@@ -1,5 +1,8 @@
 param(
-    [string]$RendezvousURL = ""
+    [string]$RendezvousURL = "",
+    # Public answer-signing key of that server ("APN rdv-server -print-signing-key"). Built in, it
+    # lets clients check even their first answer from the server.
+    [string]$RendezvousKey = ""
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,6 +16,11 @@ $ldflags = "-s -w"
 if ($RendezvousURL -ne "") {
     $ldflags += " -X relayvpn/internal/config.DefaultRendezvousURL=$RendezvousURL"
     Write-Host "Embedding default Rendezvous URL: $RendezvousURL"
+}
+if ($RendezvousKey -ne "") {
+    if ($RendezvousKey -notmatch '^[A-Za-z0-9+/]{43}=$') { throw "RendezvousKey must be a base64 Ed25519 public key (44 characters)" }
+    $ldflags += " -X relayvpn/internal/config.DefaultRendezvousKey=$RendezvousKey"
+    Write-Host "Embedding the Rendezvous answer-signing key"
 }
 
 $targets = @(

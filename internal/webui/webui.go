@@ -199,6 +199,9 @@ func Start(ctx context.Context, opts Options) error {
 				Fingerprint      string `json:"fingerprint"`
 				RememberPassword bool   `json:"remember_password"`
 				UseSavedPassword bool   `json:"use_saved_password"`
+				// AllowLegacy: the user agreed to reach an older host over the 443 path without
+				// end-to-end encryption.
+				AllowLegacy bool `json:"allow_legacy"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -206,6 +209,9 @@ func Start(ctx context.Context, opts Options) error {
 			}
 			connCtx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 			defer cancel()
+			if body.AllowLegacy {
+				connCtx = p2p.WithLegacyWSAllowed(connCtx)
+			}
 
 			secret := strings.TrimSpace(body.Password)
 			if secret == "" {
@@ -225,6 +231,10 @@ func Start(ctx context.Context, opts Options) error {
 				info, err = opts.Peer.ConnectSmartWithOptions(connCtx, body.Target, secret, body.RememberPassword, body.UseSavedPassword)
 			}
 			if err != nil {
+				if p2p.IsLegacyConsentError(err) && !body.AllowLegacy {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": p2p.LegacyConsentMessage(), "need_legacy_consent": true})
+					return
+				}
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return
 			}
@@ -482,6 +492,33 @@ func Start(ctx context.Context, opts Options) error {
 			}
 			opts.Peer.SetHideFromLAN(body.Hide)
 			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
+		}))
+
+		mux.HandleFunc("POST /api/peer/hide-ip", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Hide bool `json:"hide"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			opts.Peer.SetHideIP(body.Hide)
+			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
+		}))
+
+		mux.HandleFunc("GET /api/peer/security-events", func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, map[string]any{"events": opts.Peer.SecurityEvents(0)})
+		})
+		mux.HandleFunc("POST /api/peer/security-events/clear", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			opts.Peer.ClearSecurityEvents()
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}))
+		mux.HandleFunc("POST /api/peer/rendezvous-key/reset", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			if err := opts.Peer.ResetRendezvousKey(); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		}))
 
 		mux.HandleFunc("GET /api/peer/approvals", func(w http.ResponseWriter, r *http.Request) {

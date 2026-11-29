@@ -2756,6 +2756,19 @@
       <div id="apnAcctBody" style="display:grid;gap:11px"></div>
     </div>
   </div>
+  <!-- Access and security log -->
+  <div id="apnSecBackdrop" class="apn-dialog-backdrop" onclick="if(event.target===this)closeSecurityLog()">
+    <div class="apn-dialog-card" role="dialog" aria-modal="true" aria-labelledby="apnSecTitle" style="max-width:560px">
+      <div class="apn-dialog-head">
+        <div class="apn-dialog-icon">🛡</div>
+        <div style="min-width:0;flex:1">
+          <div id="apnSecTitle" class="apn-dialog-title">ประวัติการเข้าถึงและความปลอดภัย</div>
+          <div class="apn-dialog-msg" style="margin-top:3px">ใครเชื่อมต่อเข้าเครื่องนี้ ใครถูกปฏิเสธ และสัญญาณว่ามีคนดักกลางทาง (เก็บ 200 รายการล่าสุด)</div>
+        </div>
+      </div>
+      <div id="apnSecBody" style="display:grid;gap:11px"></div>
+    </div>
+  </div>
   <!-- Incoming connection request pop-up (AnyDesk-style) -->
   <div id="aprBackdrop" class="apr-backdrop">
     <div class="apr-card" role="alertdialog" aria-modal="true" aria-labelledby="aprName" aria-describedby="aprQuestion">
@@ -3994,9 +4007,100 @@
         ...opts
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if (!res.ok) {
+        // An older host can only be reached over the 443 path without end-to-end encryption:
+        // ask the user before sending the password that way.
+        if (data.need_legacy_consent && url === '/api/peer/connect' && opts.body && !opts._legacyAsked) {
+          const ok = await apnConfirm({
+            title: '⚠ เครื่องปลายทางเป็น APN เวอร์ชันเก่า',
+            message: data.error + ' — แนะนำให้อัปเดต APN ที่เครื่องปลายทางก่อน ถ้าจำเป็นต้องเข้าตอนนี้ (เช่นเพื่อเข้าไปอัปเดต) และเชื่อถือเครือข่ายที่ใช้อยู่ กด "เชื่อมต่อแบบไม่เข้ารหัสปลายทาง"',
+            okText: 'เชื่อมต่อแบบไม่เข้ารหัสปลายทาง',
+            tone: 'danger'
+          });
+          if (ok) {
+            const b = JSON.parse(opts.body);
+            b.allow_legacy = true;
+            return api(url, { ...opts, body: JSON.stringify(b), _legacyAsked: true });
+          }
+          throw new Error('ยกเลิกการเชื่อมต่อ: เครื่องปลายทางต้องอัปเดตก่อนจึงจะเชื่อมต่อแบบเข้ารหัสปลายทางได้');
+        }
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
       return data;
     }
+
+    // ---- Access and security log ----
+    let secSeenSeq = null;
+    const secWarnKinds = ['fingerprint', 'downgrade', 'rendezvous_key', 'rendezvous_sign'];
+    function secRemote(addr) {
+      if (!addr) return '';
+      if (addr.startsWith('relay:')) return 'ผ่านตัวกลาง (ไม่เห็น IP)';
+      return addr;
+    }
+    function secEventText(e) {
+      const id = String(e.device_id || '').replace(/\D/g, '');
+      const who = e.name || (id.length === 9 ? `${id.slice(0, 3)} ${id.slice(3, 6)} ${id.slice(6)}` : id) || 'ไม่ทราบชื่อ';
+      const where = secRemote(e.remote_addr);
+      switch (e.kind) {
+        case 'incoming': return `🟢 ${who} เชื่อมต่อเข้าเครื่องนี้${where ? (String(e.remote_addr).startsWith('relay:') ? ' ' : ' จาก ') + where : ''}${e.transport ? ' · ' + e.transport : ''}`;
+        case 'refused': return `⛔ ปฏิเสธ ${who}${where ? ' (' + where + ')' : ''}: ${e.detail || ''}`;
+        case 'locked_out': return `🔒 ล็อก ${where || who} ชั่วคราว เพราะใส่รหัสผิดหลายครั้ง (รอ ${e.detail || ''})`;
+        case 'fingerprint': return `⚠ ใบรับรองของ ${who} ไม่ตรงกับที่เคยเชื่อมต่อ: อาจมีคนปลอมตัว หรือเครื่องนั้นเพิ่งติดตั้งใหม่ (ไม่ได้ส่งรหัสผ่านไป)`;
+        case 'downgrade': return '⚠ มีความพยายามบังคับให้ทางสำรอง 443 ไม่เข้ารหัสปลายทาง (อาจมีคนดักกลางทาง) จึงไม่เชื่อมต่อ';
+        case 'rendezvous_key': return '⚠ Rendezvous Server แสดงกุญแจเซ็นที่ไม่ตรงกับที่บันทึกไว้: อาจมีคนปลอมเป็นเซิร์ฟเวอร์ (ไม่ได้ใช้คำตอบนั้น)';
+        case 'rendezvous_sign': return '⚠ คำตอบจาก Rendezvous Server ไม่มีลายเซ็นที่ถูกต้อง: อาจมีคนดักกลางทาง (ไม่ได้ใช้คำตอบนั้น)';
+      }
+      return `${e.kind} ${e.detail || ''}`;
+    }
+    function secTime(t) {
+      try { return new Date(t).toLocaleString('th-TH', { hour12: false }); } catch { return t; }
+    }
+    function noteSecurityEvents(d) {
+      const ev = d.security_events || [];
+      const top = ev.length ? ev[0].seq : 0;
+      if (secSeenSeq === null) { secSeenSeq = top; return; }
+      const fresh = ev.filter(e => e.seq > secSeenSeq && e.kind !== 'refused').reverse();
+      secSeenSeq = Math.max(secSeenSeq, top);
+      for (const e of fresh) showToast(secEventText(e));
+    }
+    window.openSecurityLog = async () => {
+      document.getElementById('apnSecBackdrop').classList.add('open');
+      await renderSecurityLog();
+    };
+    window.closeSecurityLog = () => document.getElementById('apnSecBackdrop')?.classList.remove('open');
+    async function renderSecurityLog() {
+      const body = document.getElementById('apnSecBody');
+      if (!body) return;
+      let ev = [];
+      try { ev = (await api('/api/peer/security-events')).events || []; } catch (err) { body.innerHTML = `<div class="err">${esc(err.message)}</div>`; return; }
+      const rows = ev.map(e => `<div style="padding:7px 9px;border-radius:8px;background:var(--surface-2);font-size:0.78rem;line-height:1.4;${secWarnKinds.includes(e.kind) || e.kind === 'locked_out' ? 'border-left:3px solid #f59e0b' : ''}">
+          <div class="muted" style="font-size:0.7rem">${esc(secTime(e.time))}</div>
+          <div>${esc(secEventText(e))}</div></div>`).join('');
+      body.innerHTML = `<div style="display:grid;gap:6px;max-height:55vh;overflow:auto">${rows || '<div class="muted">ยังไม่มีเหตุการณ์</div>'}</div>
+        <div class="apn-dialog-actions" style="justify-content:space-between">
+          <button type="button" class="secondary" style="color:var(--danger)" onclick="clearSecurityLog()">ล้างประวัติ</button>
+          <button type="button" onclick="closeSecurityLog()">ปิด</button>
+        </div>`;
+    }
+    window.clearSecurityLog = async () => {
+      const ok = await apnConfirm({ title: 'ล้างประวัติการเข้าถึง?', message: 'ประวัติการเข้าถึงและเหตุการณ์ความปลอดภัยทั้งหมดในเครื่องนี้จะถูกลบ', okText: 'ล้างประวัติ', tone: 'danger' });
+      if (!ok) return;
+      try { await api('/api/peer/security-events/clear', { method: 'POST' }); } catch (err) { showToast('⚠ ' + err.message); }
+      renderSecurityLog();
+    };
+    window.resetRendezvousKey = async () => {
+      const ok = await apnConfirm({ title: 'รีเซ็ตกุญแจของ Rendezvous Server?', message: 'ทำเฉพาะเมื่อคุณติดตั้ง Rendezvous Server ใหม่จนกุญแจเปลี่ยนเท่านั้น ถ้าไม่ได้ทำอะไรกับเซิร์ฟเวอร์ คำเตือนนี้อาจหมายถึงมีคนดักกลางทาง', okText: 'รีเซ็ตกุญแจ', tone: 'danger' });
+      if (!ok) return;
+      try { await api('/api/peer/rendezvous-key/reset', { method: 'POST' }); showToast('รีเซ็ตแล้ว: คำตอบถัดไปจะบันทึกกุญแจใหม่'); } catch (err) { showToast('⚠ ' + err.message); }
+      poll();
+    };
+    window.peerToggleHideIP = async (hide) => {
+      try {
+        await api('/api/peer/hide-ip', { method: 'POST', body: JSON.stringify({ hide }) });
+        showToast(hide ? '🕶 ซ่อน IP แล้ว: เชื่อมต่อผ่านตัวกลางเท่านั้น (ช้ากว่าต่อตรงเล็กน้อย)' : 'กลับมาต่อตรงได้แล้ว (เร็วที่สุด แต่สองฝั่งเห็น IP กัน)');
+      } catch (err) { showToast('⚠ ' + err.message); }
+      poll();
+    };
 
     function wsBaseURL() {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -4359,6 +4463,7 @@
 
     function renderPeer(d) {
       lastPeerData = d;
+      noteSecurityEvents(d);
       const peers = d.connected_peers || [];
       const saved = d.saved_peers || [];
       const disc = d.discovered_peers || [];
@@ -4746,6 +4851,24 @@
             <div class="side-row" title="ไม่ประกาศรหัสเครื่อง ชื่อเครื่อง และพอร์ตให้เครื่องอื่นในวง Wi-Fi / LAN เดียวกันเห็น (เครื่องนี้ยังเห็นเครื่องอื่นได้ และยังเชื่อมต่อด้วยรหัส 9 หลักได้ตามปกติ)">
               <span style="font-weight:600">🙈 ซ่อนเครื่องนี้จาก LAN</span>
               <label class="switch" style="margin:0"><input type="checkbox" ${d.hide_from_lan ? 'checked' : ''} onchange="peerToggleHideFromLAN(this.checked)" /><span class="slider"></span></label>
+            </div>
+
+            <div class="side-row" title="ไม่ให้อีกฝั่งรู้ IP ของเครื่องนี้: ไม่ต่อตรงกับเครื่องในอินเทอร์เน็ต เชื่อมต่อผ่านตัวกลางของ Rendezvous Server แทน (เข้ารหัสระหว่างสองเครื่อง ตัวกลางอ่านไม่ได้) ช้ากว่าต่อตรงเล็กน้อย เครื่องในวง LAN ยังต่อตรงได้">
+              <div style="min-width:0">
+                <div style="font-weight:600">🕶 ซ่อน IP (ผ่านตัวกลาง)</div>
+                <div class="muted" style="font-size:0.7rem">${d.relay_ready ? '<span style="color:var(--ok)">ตัวกลางพร้อม</span>' : esc(d.relay_status || 'ตัวกลางยังไม่พร้อม')}</div>
+              </div>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.hide_ip ? 'checked' : ''} onchange="peerToggleHideIP(this.checked)" /><span class="slider"></span></label>
+            </div>
+
+            <div class="side-tile" style="padding:8px 11px;font-size:0.73rem;line-height:1.45">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span style="font-weight:700">🛡 ความปลอดภัย</span>
+                <button class="secondary" style="padding:2px 8px;font-size:0.7rem" onclick="openSecurityLog()">ประวัติการเข้าถึง</button>
+              </div>
+              <div class="muted">${d.quic_silent ? `พอร์ต UDP เงียบต่อผู้สแกน${d.quic_dropped ? ` (ตัดทิ้ง ${d.quic_dropped} แพ็กเก็ต)` : ''}` : 'พอร์ต UDP เปิดรับทุกคน (APN_QUIC_OPEN=1)'}</div>
+              ${d.rendezvous_signing ? `<div class="muted" ${String(d.rendezvous_signing).startsWith('⚠') ? 'style="color:#fbbf24"' : ''}>Rendezvous: ${esc(d.rendezvous_signing)}${String(d.rendezvous_signing).startsWith('⚠') ? ` <a href="#" onclick="resetRendezvousKey();return false" style="color:inherit">รีเซ็ตกุญแจ</a>` : ''}</div>` : ''}
+              ${(() => { const w = (d.security_events || []).find(e => secWarnKinds.includes(e.kind) && (Date.now() - new Date(e.time)) < 86400000); return w ? `<div style="color:#fbbf24;cursor:pointer" onclick="openSecurityLog()">${esc(secEventText(w))}</div>` : ''; })()}
             </div>
 
             <div class="side-row">
