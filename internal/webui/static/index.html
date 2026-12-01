@@ -7007,6 +7007,12 @@
         showToast('⚠ เครื่องปลายทางยังเป็นเวอร์ชันเก่ากว่า v1.2.7 — กรุณาอัปเดตเครื่องปลายทางเพื่อใช้โอนไฟล์');
         return;
       }
+      // In full screen only the remote screen is drawn: the file window would open unseen behind
+      // it (and keys would keep going to the remote machine). Leave full screen first.
+      if (document.fullscreenElement) {
+        try { navigator.keyboard?.unlock?.(); } catch {}
+        try { document.exitFullscreen?.(); } catch {}
+      }
       filesPeerId = peerId;
       filesPeerName = name || peerId;
       localCurrentPath = '';
