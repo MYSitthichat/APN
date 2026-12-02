@@ -2845,6 +2845,14 @@ func (n *Node) serveIncomingClipboard(p *connectedPeer, stream io.ReadWriteClose
 }
 
 func (n *Node) serveIncomingFiles(p *connectedPeer, stream io.ReadWriteCloser) {
+	// Reading and writing any file as SYSTEM/root is at least as much as mouse and keyboard
+	// control (a file dropped in a Startup folder runs at the next sign-in). A host shared as
+	// view-only does not hand it out.
+	if !n.cfg.AllowInput {
+		_ = protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: false, Error: "เครื่องปลายทางเปิดให้ดูหน้าจออย่างเดียว จึงโอนไฟล์ไม่ได้"})
+		_ = stream.Close()
+		return
+	}
 	if err := protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: true}); err != nil {
 		_ = stream.Close()
 		return

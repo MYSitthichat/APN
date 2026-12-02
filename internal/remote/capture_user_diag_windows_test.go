@@ -19,7 +19,7 @@ import (
 func TestCaptureAsSessionUserDiag(t *testing.T) {
 	_ = os.Setenv("APN_SERVICE_WORKER", "1")
 	if dir := os.Getenv("APN_BIN_DIR"); dir == "" {
-		_ = os.Setenv("APN_BIN_DIR", `C:\ProgramData\APN\bin`)
+		_ = os.Setenv("APN_BIN_DIR", `C:\Program Files\APN\bin`)
 	}
 	t.Logf("input desktop: %q", inputDesktopName())
 	_, hasTok := sessionUserToken()
@@ -79,7 +79,7 @@ func TestCaptureAsSessionUserDiag(t *testing.T) {
 func TestCandidateStartupDiag(t *testing.T) {
 	_ = os.Setenv("APN_SERVICE_WORKER", "1")
 	if dir := os.Getenv("APN_BIN_DIR"); dir == "" {
-		_ = os.Setenv("APN_BIN_DIR", `C:\ProgramData\APN\bin`)
+		_ = os.Setenv("APN_BIN_DIR", `C:\Program Files\APN\bin`)
 	}
 	ff, ok := bootstrap.FindFFmpeg()
 	if !ok {

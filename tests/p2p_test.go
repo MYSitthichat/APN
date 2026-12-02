@@ -420,6 +420,45 @@ func TestEasyPINPermanentPasswordAndApproval(t *testing.T) {
 	verifyPeerShell(t, ctx, callerNode, "host-desk", fmt.Sprintf("APPROVED_%s", reqID))
 }
 
+// TestViewOnlyHostRefusesFiles: a host shared for viewing only (allow_input off) gives no file
+// access either: writing files as SYSTEM/root is more than mouse and keyboard.
+func TestViewOnlyHostRefusesFiles(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mk := func(id string, input bool) (*p2p.Node, *config.PeerConfig) {
+		dir := t.TempDir()
+		cfg := &config.PeerConfig{
+			PeerID: id, Name: id, PairSecret: "secret-" + id + "-1234567890",
+			QUICAddr: "127.0.0.1:0", WSAddr: "127.0.0.1:0",
+			CertFile: filepath.Join(dir, "peer.crt"), KeyFile: filepath.Join(dir, "peer.key"),
+			AllowScreen: true, AllowInput: input,
+		}
+		n, err := p2p.NewNode(cfg, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.StartAsync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return n, cfg
+	}
+	viewer, _ := mk("viewer", true)
+	host, hostCfg := mk("viewonly", false)
+	snap := host.Snapshot()
+	if _, err := viewer.ConnectDirect(ctx, snap.QUICListenAddr, hostCfg.PairSecret, snap.Fingerprint); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	st, _, err := viewer.OpenPeerStream(ctx, "viewonly", protocol.StreamOpenRequest{Mode: protocol.ModeFiles})
+	if err == nil {
+		_ = st.Close()
+		t.Fatal("a view-only host opened a file stream")
+	}
+	if !strings.Contains(err.Error(), "ดูหน้าจออย่างเดียว") {
+		t.Fatalf("unexpected error %v", err)
+	}
+}
+
 // TestReverseAccessDeniedByDefault: a device you connect to must not get screen, shell, files,
 // clipboard or tunnels on YOUR machine (it never proved it knows your password).
 func TestReverseAccessDeniedByDefault(t *testing.T) {

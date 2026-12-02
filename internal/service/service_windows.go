@@ -98,24 +98,23 @@ func SystemBinaryPath() string {
 	return filepath.Join(pf, "APN", "APN.exe")
 }
 
-// SystemDataDir returns C:\ProgramData\APN.
+// SystemDataDir returns C:\Program Files\APN\data: config, keys and logs of the System
+// Service, readable only by SYSTEM and Administrators (C:\ProgramData\APN until v1.3.47, see
+// secure_windows.go).
 func SystemDataDir() string {
-	pd := os.Getenv("ProgramData")
-	if pd == "" {
-		pd = `C:\ProgramData`
-	}
-	return filepath.Join(pd, "APN")
+	return filepath.Join(filepath.Dir(SystemBinaryPath()), "data")
 }
 
-// SystemConfigPath returns C:\ProgramData\APN\peer.json.
+// SystemConfigPath returns C:\Program Files\APN\data\peer.json.
 func SystemConfigPath() string {
 	return filepath.Join(SystemDataDir(), "peer.json")
 }
 
 
-// SystemBinDir returns C:\ProgramData\APN\bin (persistent ffmpeg.exe, cloudflared.exe, wintun.dll for LocalSystem).
+// SystemBinDir returns C:\Program Files\APN\bin (persistent ffmpeg.exe, cloudflared.exe,
+// wintun.dll for LocalSystem), where standard users can read and run but not create files.
 func SystemBinDir() string {
-	return filepath.Join(SystemDataDir(), "bin")
+	return filepath.Join(filepath.Dir(SystemBinaryPath()), "bin")
 }
 
 // IsElevated reports whether the current process has Administrator / LocalSystem privileges.
@@ -206,6 +205,11 @@ func InstallSystemService(migrateCfg, migrateBin string) (Info, error) {
 			return GetInfo(), fmt.Errorf("คัดลอก APN.exe ไปยัง %s ไม่สำเร็จ: %w", dstExe, err)
 		}
 	}
+	// The data and bin folders get their permissions before anything is written into them, and
+	// an install from before v1.3.48 is moved out of C:\ProgramData\APN.
+	if err := SecureSystemDataDir(true); err != nil {
+		return GetInfo(), fmt.Errorf("เตรียมโฟลเดอร์ข้อมูลของ APN ไม่สำเร็จ: %w", err)
+	}
 	// Copy wintun.dll next to Program Files\APN if present
 	curDir := filepath.Dir(curExe)
 	for _, dll := range []string{"wintun.dll", "wintun-arm64.dll"} {
@@ -218,7 +222,14 @@ func InstallSystemService(migrateCfg, migrateBin string) (Info, error) {
 
 	// Preserve existing Device ID, Permanent Password, Saved Peers & FFmpeg/Cloudflared helpers!
 	migrateConfigDir(migrateCfg, SystemDataDir())
-	migrateBinDir(migrateBin, SystemBinDir())
+	// The helpers are not copied from the installing user's folder (%LOCALAPPDATA%): with an
+	// administrator typing their password into a standard user's UAC prompt, those files are
+	// the standard user's and would then run as SYSTEM. The service downloads its own pinned,
+	// hash-checked copies. (wintun.dll next to the installer above comes with APN.exe itself,
+	// which is installed from that same folder.)
+	_ = migrateBin
+	// Copied files take the folders' permissions; this drops anything explicit they carried.
+	_ = SecureSystemDataDir(true)
 
 	// Enable Windows SoftwareSASGeneration=3 so APNService can send Ctrl+Alt+Del (SendSAS) on the Lock Screen!
 	runHiddenWin("reg.exe", "add", `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System`,

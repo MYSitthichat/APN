@@ -29,7 +29,7 @@ func preflightTUN() error {
 	}
 	// wireguard-go loads wintun.dll with LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
 	// which intentionally ignores SetDllDirectoryW & PATH. Ensure wintun.dll is staged right next to the
-	// running executable (e.g. C:\ProgramData\APN\wintun.dll for APNService) AND pre-load it into the process.
+	// running executable (e.g. C:\Program Files\APN\wintun.dll for APNService) AND pre-load it into the process.
 	if exe, err := os.Executable(); err == nil {
 		_ = stageWintunBeside(wtPath, filepath.Dir(exe))
 	}

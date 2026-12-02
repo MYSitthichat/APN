@@ -215,9 +215,12 @@ func remoteBaseName(p string) string {
 	return p
 }
 
-// safeName refuses names that would leave the destination folder.
+// safeName refuses names that would leave the destination folder. Names come from the other
+// machine's listing: on Windows a "name:stream" (an alternate data stream) or a device name
+// (CON, NUL, COM1) is refused too.
 func safeName(n string) bool {
-	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, `/\`) && !strings.Contains(n, "\x00")
+	return n != "" && n != "." && n != ".." && !strings.ContainsAny(n, `/\`) && !strings.Contains(n, "\x00") &&
+		filepath.IsLocal(n)
 }
 
 // planPush expands the selected local files and folders. Each folder lands as a folder of the

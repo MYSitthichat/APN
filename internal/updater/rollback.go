@@ -90,6 +90,16 @@ func pendingFor(exe, curVersion string) *updateMarker {
 	return mk
 }
 
+// UpdatePending reports that the running version was just installed by a self-update and has
+// not been confirmed yet, i.e. a rollback to the previous version is still possible.
+func UpdatePending(curVersion string) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	return pendingFor(exe, curVersion) != nil
+}
+
 // ConfirmUpdate marks the running version as good: the marker and the kept previous binary are
 // removed. Safe to call when there is nothing to confirm.
 func ConfirmUpdate(curVersion string) {

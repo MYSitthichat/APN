@@ -8,6 +8,12 @@ func SystemBinaryPath() string { return "" }
 func SystemDataDir() string    { return "" }
 func SystemConfigPath() string { return "" }
 func SystemBinDir() string     { return "" }
+
+// SecureSystemDataDir has nothing to lock down on this OS.
+func SecureSystemDataDir(removeOld bool) error { return nil }
+
+// WorkerConfigPath returns p.
+func WorkerConfigPath(p string) string { return p }
 func IsElevated() bool         { return false }
 
 func GetInfo() Info {

@@ -279,6 +279,15 @@ func runPeer(args []string, logger *slog.Logger) error {
 		if binDir := service.SystemBinDir(); binDir != "" {
 			_ = os.Setenv("APN_BIN_DIR", binDir)
 		}
+		// Keys, config and the helper tools must not be readable or replaceable by other users
+		// (Windows: data and bin under C:\Program Files\APN, moved from C:\ProgramData\APN).
+		// The old folder is removed only once this version is confirmed: a rollback to the
+		// previous version needs its files there.
+		if err := service.SecureSystemDataDir(!updater.UpdatePending(appVersion)); err != nil {
+			logger.Warn("preparing the APN data folders was incomplete", "err", err)
+		}
+		// A service host from before the move still passes the old config path.
+		*cfgPath = service.WorkerConfigPath(*cfgPath)
 		*trayIcon = false
 		*openBrowser = false
 	}

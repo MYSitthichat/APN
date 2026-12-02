@@ -126,27 +126,14 @@ func DeleteLocal(rawPath string) error {
 	return os.RemoveAll(target)
 }
 
+// defaultShortcuts are the one-click folder buttons: the signed-in user's folders, then the
+// drives (or / on Linux and macOS).
 func defaultShortcuts() []FileShortcut {
 	var out []FileShortcut
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		out = append(out, FileShortcut{Label: "🏠 Home", Path: home})
-		for _, sub := range []struct{ label, dir string }{
-			{"🖥 Desktop", "Desktop"},
-			{"📥 Downloads", "Downloads"},
-			{"📄 Documents", "Documents"},
-		} {
-			p := filepath.Join(home, sub.dir)
-			if st, err := os.Stat(p); err == nil && st.IsDir() {
-				out = append(out, FileShortcut{Label: sub.label, Path: p})
-			}
-		}
+	for _, f := range signedInUserFolders() {
+		out = append(out, FileShortcut{Label: f.label, Path: f.path})
 	}
-	if runtime.GOOS == "windows" {
-		out = append(out, FileShortcut{Label: "💾 Drives", Path: "__roots__"})
-	} else {
-		out = append(out, FileShortcut{Label: "💾 /", Path: "/"})
-	}
-	return out
+	return append(out, rootShortcuts()...)
 }
 
 func buildListResponse(rawPath string) FileResponse {
@@ -154,7 +141,7 @@ func buildListResponse(rawPath string) FileResponse {
 	p := strings.TrimSpace(rawPath)
 
 	if p == "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
+		if home := userFolderPath("home"); home != "" {
 			p = home
 		} else if runtime.GOOS == "windows" {
 			p = "__roots__"
@@ -166,15 +153,12 @@ func buildListResponse(rawPath string) FileResponse {
 	// Windows drive root picker
 	if p == "__roots__" && runtime.GOOS == "windows" {
 		var drives []FileEntry
-		for ch := 'A'; ch <= 'Z'; ch++ {
-			root := fmt.Sprintf("%c:\\", ch)
-			if _, err := os.Stat(root); err == nil {
-				drives = append(drives, FileEntry{
-					Name:  fmt.Sprintf("Drive (%c:)", ch),
-					Path:  root,
-					IsDir: true,
-				})
-			}
+		for _, root := range driveRoots() {
+			drives = append(drives, FileEntry{
+				Name:  fmt.Sprintf("Drive (%s)", root[:2]),
+				Path:  root,
+				IsDir: true,
+			})
 		}
 		return FileResponse{
 			OK:        true,
@@ -278,14 +262,14 @@ var uploadSeq atomic.Uint64
 func handleRemoteUpload(stream io.ReadWriteCloser, req FileRequest, recvCounter *atomic.Int64) error {
 	dir := strings.TrimSpace(req.Path)
 	if dir == "" || dir == "__roots__" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dir = filepath.Join(home, "Downloads")
-		} else {
-			dir = os.TempDir()
+		if dir = userFolderPath("downloads"); dir == "" {
+			if dir = userFolderPath("home"); dir == "" {
+				return protocol.WriteMessage(stream, FileResponse{OK: false, Error: "กรุณาเปิดโฟลเดอร์ปลายทางก่อน"})
+			}
 		}
 	}
 	name := filepath.Base(strings.TrimSpace(req.Name))
-	if name == "" || name == "." || name == "/" || name == `\` {
+	if !filepath.IsLocal(name) {
 		return protocol.WriteMessage(stream, FileResponse{OK: false, Error: "ชื่อไฟล์ไม่ถูกต้อง"})
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {

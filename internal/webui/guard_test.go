@@ -91,6 +91,15 @@ func TestLocalGuardHeadersAndSelfCaller(t *testing.T) {
 	if resp.Header.Get("X-Frame-Options") != "SAMEORIGIN" || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'self'") {
 		t.Fatalf("missing anti-framing headers: %v", resp.Header)
 	}
+	// API answers (file listings, peers) are never kept in the app window's disk cache.
+	api, err := http.Get(srv.URL + "/api/local/files/list?path=C%3A%5C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	api.Body.Close()
+	if api.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("API answer cacheable: %q", api.Header.Get("Cache-Control"))
+	}
 }
 
 // curlStatus fetches url with the system curl (a separate process) and returns the HTTP status.

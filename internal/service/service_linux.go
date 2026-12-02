@@ -22,6 +22,13 @@ func SystemDataDir() string    { return "/etc/apn" }
 func SystemConfigPath() string { return "/etc/apn/peer.json" }
 func SystemBinDir() string     { return "/var/lib/apn/bin" }
 
+// SecureSystemDataDir is a no-op on Linux: keys and config are written 0600 under root-owned
+// /etc/apn and the helpers live in root-owned /var/lib/apn/bin.
+func SecureSystemDataDir(removeOld bool) error { return nil }
+
+// WorkerConfigPath returns p: the Linux service paths have not changed.
+func WorkerConfigPath(p string) string { return p }
+
 
 func IsElevated() bool {
 	return os.Geteuid() == 0

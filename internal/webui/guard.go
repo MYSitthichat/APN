@@ -44,6 +44,11 @@ func localGuard(next http.Handler, logger *slog.Logger) http.Handler {
 		w.Header().Set("Content-Security-Policy", "frame-ancestors 'self'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			// Answers carry file and folder names, peers and settings: the app window's browser
+			// profile must not keep them in its disk cache.
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

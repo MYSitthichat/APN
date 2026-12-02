@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -246,5 +247,27 @@ func TestJoinRemotePath(t *testing.T) {
 	}
 	if remoteBaseName(`D:\a\b\`) != "b" || remoteBaseName("/x/y") != "y" {
 		t.Error("remoteBaseName")
+	}
+}
+
+// Names in the other machine's listing that would land outside the folder are refused; on
+// Windows so are alternate data streams and device names.
+func TestSafeName(t *testing.T) {
+	for _, n := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b"} {
+		if safeName(n) {
+			t.Errorf("safeName(%q) = true", n)
+		}
+	}
+	for _, n := range []string{"report.pdf", "รูป 1.jpg", ".bashrc"} {
+		if !safeName(n) {
+			t.Errorf("safeName(%q) = false", n)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, n := range []string{"a.txt:Zone.Identifier", "CON", "COM1", "nul"} {
+			if safeName(n) {
+				t.Errorf("safeName(%q) = true on Windows", n)
+			}
+		}
 	}
 }

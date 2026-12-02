@@ -21,7 +21,7 @@ type Status struct {
 }
 
 // DefaultConfigPath returns the persistent config path for APN
-// (uses system-wide C:\ProgramData\APN\peer.json or /etc/apn/peer.json when running as System Service,
+// (uses system-wide C:\Program Files\APN\data\peer.json or /etc/apn/peer.json when running as System Service,
 // otherwise per-user config dir with automatic migration from ./peer-config/peer.json).
 func DefaultConfigPath() string {
 	if os.Getenv("APN_SERVICE_WORKER") == "1" {

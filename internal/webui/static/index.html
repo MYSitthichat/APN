@@ -3274,6 +3274,8 @@
     window.closeSessionTab = (key) => {
       const idx = sessionTabs.findIndex(t => t.key === key);
       if (idx === -1) return;
+      // Disconnected: the file window starts from the home folders next time.
+      forgetFileDirs(sessionTabs[idx].agentId);
       sessionTabs.splice(idx, 1);
 
       const frame = document.querySelector(`.remote-tab-frame[data-tab-key="${CSS.escape(key)}"]`);
@@ -6644,6 +6646,7 @@
       toggleRemoteSettingsPop(false);
       releaseHeldKeys();
       screenManualClose = true;
+      if (activeScreenTarget) forgetFileDirs(activeScreenTarget.agentId);
       activeScreenTarget = null;
       if (screenReconnectTimer) { clearTimeout(screenReconnectTimer); screenReconnectTimer = null; }
       teardownScreenStream();
@@ -7263,6 +7266,19 @@
     const selectedLocal = new Set();
     const selectedRemote = new Set();
     let ftProgressTimer = null;
+    // The folders last open on each side, per remote machine, so closing the file window to work
+    // on the remote screen and opening it again lands where it was. Kept in memory only (never in
+    // storage the browser writes to disk) and forgotten when the session is closed.
+    const ftLastDirs = new Map();
+    function rememberFileDir(side, path) {
+      if (!filesPeerId || !path) return;
+      const d = ftLastDirs.get(filesPeerId) || {};
+      d[side] = path;
+      ftLastDirs.set(filesPeerId, d);
+    }
+    function forgetFileDirs(peerId) {
+      if (peerId) ftLastDirs.delete(peerId);
+    }
 
     function fileIconFor(entry) {
       if (entry.is_dir) return '📁';
@@ -7309,8 +7325,10 @@
       document.getElementById('remotePaneTitle').textContent = `🌐 ${filesPeerName} (Remote)`;
       document.getElementById('filesTransferBar').style.display = 'none';
       document.getElementById('filesModal').classList.add('open');
-      loadLocalDir('');
-      loadRemoteDir('');
+      // Back where it was, unless that folder is gone (then the home folder).
+      const last = ftLastDirs.get(peerId) || {};
+      loadLocalDir(last.local || '', true);
+      loadRemoteDir(last.remote || '', true);
     };
 
     window.closeFilesModal = () => {
@@ -7410,12 +7428,13 @@
       updateTransferButtonCounts();
     };
 
-    window.loadLocalDir = async (dirPath = '') => {
+    window.loadLocalDir = async (dirPath = '', homeIfGone = false) => {
       const body = document.getElementById('localListBody');
       body.innerHTML = '<div class="muted" style="padding:22px;text-align:center">⏳ กำลังเปิดโฟลเดอร์เครื่องนี้...</div>';
       try {
         const res = await api(`/api/local/files/list?path=${encodeURIComponent(dirPath || '')}`);
         localCurrentPath = res.path || '';
+        rememberFileDir('local', localCurrentPath);
         localParentPath = res.parent || '';
         localEntriesCache = res.entries || [];
         selectedLocal.clear();
@@ -7428,17 +7447,19 @@
         body.innerHTML = renderFilePaneRows('local', localEntriesCache);
         updateTransferButtonCounts();
       } catch (err) {
+        if (homeIfGone && dirPath) return loadLocalDir('');
         body.innerHTML = `<div style="padding:22px;text-align:center;color:var(--danger)">⚠️ ${esc(err.message)}</div>`;
       }
     };
 
-    window.loadRemoteDir = async (dirPath = '') => {
+    window.loadRemoteDir = async (dirPath = '', homeIfGone = false) => {
       if (!filesPeerId) return;
       const body = document.getElementById('filesListBody');
       body.innerHTML = '<div class="muted" style="padding:22px;text-align:center">⏳ กำลังเปิดโฟลเดอร์ปลายทาง...</div>';
       try {
         const res = await api(`/api/peer/files/list?peer_id=${encodeURIComponent(filesPeerId)}&path=${encodeURIComponent(dirPath || '')}`);
         filesCurrentPath = res.path || '';
+        rememberFileDir('remote', filesCurrentPath);
         filesParentPath = res.parent || '';
         remoteEntriesCache = res.entries || [];
         selectedRemote.clear();
@@ -7451,6 +7472,7 @@
         body.innerHTML = renderFilePaneRows('remote', remoteEntriesCache);
         updateTransferButtonCounts();
       } catch (err) {
+        if (homeIfGone && dirPath) return loadRemoteDir('');
         body.innerHTML = `<div style="padding:22px;text-align:center;color:var(--danger)">⚠️ ${esc(err.message)}</div>`;
       }
     };
