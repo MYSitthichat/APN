@@ -210,3 +210,45 @@ func TestHideIPPublishesNothing(t *testing.T) {
 		t.Fatalf("direct connect to a public IP in hide mode: %v", err)
 	}
 }
+
+// TestRendezvousOutageIsNoAlarm: after the key is pinned, an unsigned gateway error page (a
+// Cloudflare 502 while the server is unreachable) is refused like any unsigned answer but is not
+// logged as possible interception; an unsigned 200 still is, with its HTTP status.
+func TestRendezvousOutageIsNoAlarm(t *testing.T) {
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	real := rendezvous.NewServer(rendezvous.Options{RatePerMin: -1, Logger: quiet})
+	var handler http.Handler = real.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { handler.ServeHTTP(w, r) }))
+	defer ts.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	n := newRDVNode(t, ctx, "700100201", ts.URL, ts.Client())
+	n.registerWithRendezvous(ctx)
+	if n.cfg.RendezvousKey == "" {
+		t.Fatal("key not pinned")
+	}
+	before := len(n.SecurityEvents(50))
+
+	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "<html>502 Bad gateway</html>")
+	})
+	n.registerWithRendezvous(ctx)
+	if st := n.Snapshot().RendezvousStatus; st == "online" {
+		t.Fatal("a 502 page was taken as a registration")
+	}
+	if got := len(n.SecurityEvents(50)); got != before {
+		t.Fatalf("an outage was logged as a security event: %+v", n.SecurityEvents(1))
+	}
+
+	handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del(rendezvous.HeaderNonce)
+		real.Handler().ServeHTTP(w, r)
+	})
+	n.registerWithRendezvous(ctx)
+	ev := n.SecurityEvents(1)
+	if len(ev) == 0 || ev[0].Kind != secEventRendezvousSign || !strings.Contains(ev[0].Detail, "HTTP 200") {
+		t.Fatalf("unsigned 200 not logged with its status: %+v", ev)
+	}
+}

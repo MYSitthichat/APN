@@ -467,8 +467,11 @@ func (n *Node) RequestQuit() {
 	}
 }
 
-// updateCheckInterval is how often a running APN looks for a new version in the background.
-var updateCheckInterval = 3 * time.Hour
+// updateCheckInterval is how often a running APN looks for a new version in the background, so
+// the Update button's "!" shows soon after a release (3 h until v1.3.45 left it hidden for
+// hours). The rendezvous server fetches from GitHub at most once per forcedReleaseMinGap however
+// many clients ask, so this costs GitHub nothing.
+var updateCheckInterval = 30 * time.Minute
 
 // CheckUpdate checks the release manifest for a newer APN version.
 func (n *Node) CheckUpdate(ctx context.Context) updater.Status {

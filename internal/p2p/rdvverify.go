@@ -163,10 +163,15 @@ func (t *rdvVerifyTransport) RoundTrip(req *http.Request) (*http.Response, error
 	sig, _ := base64.StdEncoding.DecodeString(resp.Header.Get(rendezvous.HeaderSig))
 
 	switch {
+	case pinned != nil && len(sig) == 0 && resp.StatusCode >= 500:
+		// A gateway or server error page (e.g. Cloudflare 502/520 while the origin is briefly
+		// unreachable) carries no signature. It is not used either way, so it is an outage, not
+		// a sign of interception: no security alarm.
+		return nil, fmt.Errorf("Rendezvous Server ไม่พร้อมชั่วคราว (HTTP %d)", resp.StatusCode)
 	case pinned != nil:
 		if len(sig) == 0 || !ed25519.Verify(pinned, msg, sig) {
 			kind := secEventRendezvousSign
-			detail := "unsigned or badly signed answer for " + req.Method + " " + path
+			detail := fmt.Sprintf("unsigned or badly signed answer (HTTP %d, %s) for %s %s", resp.StatusCode, resp.Header.Get("Content-Type"), req.Method, path)
 			if shown != nil && !shown.Equal(pinned) {
 				kind, detail = secEventRendezvousKey, "the server showed a different signing key for "+req.Method+" "+path
 			}
