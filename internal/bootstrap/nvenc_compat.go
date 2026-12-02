@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -45,6 +46,32 @@ var (
 // nvencCompatRetry is how long after a failed download the next session tries again.
 const nvencCompatRetry = 30 * time.Minute
 
+// The download is continued up to nvencCompatAttempts times, nvencCompatPause apart, within
+// nvencCompatMaxTime: about 150 MB from GitHub can take a long time on a slow link.
+var (
+	nvencCompatAttempts = 20
+	nvencCompatPause    = 20 * time.Second
+	nvencCompatMaxTime  = 3 * time.Hour
+)
+
+// NVENCCompatProgress returns the bytes downloaded so far and the full size (0 if unknown)
+// while the compat FFmpeg downloads.
+func NVENCCompatProgress() (done, total int64) {
+	nvencCompatMu.Lock()
+	m := nvencCompatMgr
+	running := nvencCompatState == "running"
+	nvencCompatMu.Unlock()
+	if m == nil || !running {
+		return 0, 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.totalBytes < 0 {
+		return m.dlBytes, 0
+	}
+	return m.dlBytes, m.totalBytes
+}
+
 // NVENCCompatBuild is an FFmpeg build for NVIDIA drivers older than the main build needs.
 type NVENCCompatBuild struct {
 	Name      string // FFmpeg branch, also the install folder suffix
@@ -56,7 +83,8 @@ var (
 	nvencCompatMu     sync.Mutex
 	nvencCompatState  string // "", "running", "done", "failed: ..."
 	nvencCompatFailAt time.Time
-	driverReadRoot    = "/" // tests point this at a fake root
+	nvencCompatMgr    *Manager // the running download, for its progress
+	driverReadRoot    = "/"    // tests point this at a fake root
 )
 
 // NVENCCompatState describes the compat FFmpeg download for the stats panel: "" (not needed or
@@ -141,6 +169,12 @@ func nvencCompatFor(driver string) *NVENCCompatBuild {
 	return nil
 }
 
+// NVENCCompatAvailable reports a Linux NVIDIA driver too old for the main FFmpeg for which a
+// compat build exists, i.e. NVENC works once NVENCFFmpeg has it.
+func NVENCCompatAvailable() bool {
+	return runtime.GOOS == "linux" && runtime.GOARCH == "amd64" && nvencCompatFor(NVIDIADriverVersion()) != nil
+}
+
 func nvencCompatPath(b *NVENCCompatBuild) string {
 	return filepath.Join(BinDir(), "ffmpeg-nvenc-"+b.Name, "ffmpeg")
 }
@@ -177,12 +211,27 @@ func requestNVENCCompat(b *NVENCCompatBuild) {
 
 	go func() {
 		logger := slog.Default()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), nvencCompatMaxTime)
 		defer cancel()
 		dest := nvencCompatPath(b)
+		mgr := NewManager(logger)
+		nvencCompatMu.Lock()
+		nvencCompatMgr = mgr
+		nvencCompatMu.Unlock()
 		err := os.MkdirAll(filepath.Dir(dest), 0o755)
-		if err == nil {
-			err = NewManager(logger).downloadAndExtractLinuxFFmpeg(ctx, b.Pin, dest, "กำลังดาวน์โหลด FFmpeg "+b.Name+" สำหรับ driver NVIDIA รุ่นเก่า...")
+		// A slow or interrupted download continues where it stopped (downloadResumable), so it
+		// is tried again a few times before giving up until nvencCompatRetry.
+		for attempt := 1; err == nil; attempt++ {
+			err = mgr.downloadAndExtractLinuxFFmpeg(ctx, b.Pin, dest, "กำลังดาวน์โหลด FFmpeg "+b.Name+" สำหรับ driver NVIDIA รุ่นเก่า...")
+			if err == nil || attempt >= nvencCompatAttempts || ctx.Err() != nil || errors.Is(err, errHashMismatch) {
+				break
+			}
+			logger.Info("ffmpeg for older NVIDIA drivers: download interrupted, continuing", "attempt", attempt, "err", err)
+			select {
+			case <-ctx.Done():
+			case <-time.After(nvencCompatPause):
+			}
+			err = nil
 		}
 		nvencCompatMu.Lock()
 		if err != nil {

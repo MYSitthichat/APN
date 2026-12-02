@@ -405,6 +405,7 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 				snap.FFmpegUpdate = bootstrap.FFmpegWGCUpgradeState()
 				if snap.NVENCCompat = bootstrap.NVENCCompatState(); snap.NVENCCompat != "" {
 					snap.NVIDIADriver = bootstrap.NVIDIADriverVersion()
+					snap.NVENCCompatDone, snap.NVENCCompatTotal = bootstrap.NVENCCompatProgress()
 				}
 				snap.setLoad(load.Sample())
 				msg, _ := json.Marshal(map[string]any{"stats": snap})

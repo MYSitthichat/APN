@@ -5694,7 +5694,12 @@
       const nc = String(hs.nvenc_compat || '');
       const drv = hs.nvidia_driver ? ` (driver ${hs.nvidia_driver})` : '';
       let compat = '';
-      if (nc === 'running') compat = `⏳ กำลังดาวน์โหลด FFmpeg ที่ใช้ NVENC กับ driver NVIDIA รุ่นนี้ได้${drv} — จะสลับไปเข้ารหัสด้วยการ์ดจอเองเมื่อเสร็จ ไม่ต้องอัปเดต driver`;
+      if (nc === 'running') {
+        const done = hs.nvenc_compat_done || 0, total = hs.nvenc_compat_total || 0;
+        const mb = (b) => (b / 1048576).toFixed(0);
+        const prog = total > 0 ? ` ${Math.floor(done * 100 / total)}% (${mb(done)}/${mb(total)} MB)` : (done > 0 ? ` ${mb(done)} MB` : '');
+        compat = `⏳ กำลังดาวน์โหลด FFmpeg ที่ใช้ NVENC กับ driver NVIDIA รุ่นนี้ได้${drv}${prog} — จะสลับไปเข้ารหัสด้วยการ์ดจอเองเมื่อเสร็จ ไม่ต้องอัปเดต driver`;
+      }
       else if (nc === 'done') compat = `✅ ใช้ FFmpeg ที่รองรับ driver NVIDIA รุ่นนี้${drv}`;
       else if (nc.startsWith('failed')) compat = `⚠ ดาวน์โหลด FFmpeg สำหรับ driver NVIDIA รุ่นนี้ไม่สำเร็จ${drv}: ` + nc.replace(/^failed:\s*/, '');
       if (!lines && !up && !compat) return '';

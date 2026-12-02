@@ -376,6 +376,11 @@ var nvencDriverRe = regexp.MustCompile(`(?i)minimum required nvidia driver for n
 
 // driverHint turns "driver too old" encoder errors into the action that fixes them.
 func driverHint(stderr string) string {
+	if bootstrap.NVENCCompatAvailable() && (nvencDriverRe.MatchString(stderr) ||
+		strings.Contains(strings.ToLower(stderr), "driver does not support the required nvenc api version")) {
+		// Linux: APN fetches an FFmpeg that works with this driver (bootstrap.NVENCFFmpeg).
+		return "driver NVIDIA รุ่นนี้ใช้กับ FFmpeg หลักไม่ได้ — APN ใช้ FFmpeg สำรองที่รองรับแทน ไม่ต้องอัปเดต driver"
+	}
 	if m := nvencDriverRe.FindStringSubmatch(stderr); len(m) == 2 {
 		return "ต้องอัปเดต driver NVIDIA เป็น " + strings.TrimSuffix(m[1], ".00") + " ขึ้นไปจึงจะใช้ NVENC ได้"
 	}

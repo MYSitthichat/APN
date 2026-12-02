@@ -102,6 +102,9 @@ type streamStatsSnapshot struct {
 	// one (running, done, failed: ...), with the driver version it is for.
 	NVENCCompat  string `json:"nvenc_compat,omitempty"`
 	NVIDIADriver string `json:"nvidia_driver,omitempty"`
+	// Bytes downloaded and full size while NVENCCompat is "running".
+	NVENCCompatDone  int64 `json:"nvenc_compat_done,omitempty"`
+	NVENCCompatTotal int64 `json:"nvenc_compat_total,omitempty"`
 	// Host load over the last second; nil when it cannot be measured on this host.
 	CPU       *float64 `json:"cpu,omitempty"`
 	GPU       *float64 `json:"gpu,omitempty"`

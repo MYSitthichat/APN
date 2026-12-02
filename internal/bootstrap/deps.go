@@ -605,62 +605,22 @@ func (m *Manager) downloadAndExtractZipEntry(ctx context.Context, pin pinnedDown
 }
 
 func (m *Manager) downloadAndExtractLinuxFFmpeg(ctx context.Context, pin pinnedDownload, destPath, stageLabel string) error {
-	rawURL := pin.URL
-	client := &http.Client{Timeout: 10 * time.Minute}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("User-Agent", "APN-Bootstrap/1.3")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
+	// The archive is kept after a failed download and continued next time (downloadResumable);
+	// it is deleted once used or when its hash does not match.
 	tmpArc := destPath + ".tar.xz"
-	defer os.Remove(tmpArc)
-
-	outFile, err := os.OpenFile(tmpArc, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	var downloaded, total int64
+	err := downloadResumable(ctx, pin.URL, tmpArc, func(done, size int64) {
+		downloaded, total = done, size
+		pct := 10
+		if size > 0 {
+			pct = int(done * 90 / size)
+		}
+		m.setProgress(stageLabel, pct, done, size)
+	})
 	if err != nil {
 		return err
 	}
-	total := resp.ContentLength
-	var downloaded int64
-	buf := make([]byte, 64*1024)
-	lastUI := time.Now()
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, werr := outFile.Write(buf[:n]); werr != nil {
-				_ = outFile.Close()
-				return werr
-			}
-			downloaded += int64(n)
-			if time.Since(lastUI) >= 150*time.Millisecond {
-				lastUI = time.Now()
-				pct := 10
-				if total > 0 {
-					pct = int(downloaded * 90 / total)
-				}
-				m.setProgress(stageLabel, pct, downloaded, total)
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			_ = outFile.Close()
-			return rerr
-		}
-	}
-	if err := outFile.Close(); err != nil {
-		return err
-	}
+	defer os.Remove(tmpArc)
 	if err := verifyFileSHA256(tmpArc, pin.SHA256); err != nil {
 		return err
 	}
