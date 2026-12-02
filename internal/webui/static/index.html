@@ -5064,7 +5064,7 @@
       decodePick.n = 0;
       decodePick.sum = 0;
       // Not from inside the decoder's own output callback.
-      setTimeout(() => { resetH264Decoder(); sendInput({ type: 'keyframe' }); }, 0);
+      setTimeout(() => { resetH264Decoder('switch'); sendInput({ type: 'keyframe' }); }, 0);
     }
     function noteDecodeLatency(kind, ms) {
       if (kind !== 'h264' || decodePick.done || decodePick.checking) return;
@@ -5131,7 +5131,7 @@
     // after a decoder reset while frames kept arriving.
     const FREEZE_MIN_MS = 150, FREEZE_WINDOW_MS = 30000;
     const freezeLog = []; // {at, ms}
-    let lastVideoRecvAt = 0, gapPending = null, keyWaitSince = 0, keyWaitFrames = 0, freezeCandidate = null;
+    let lastVideoRecvAt = 0, gapPending = null, keyWaitSince = 0, keyWaitFrames = 0, freezeCandidate = null, keyWaitReason = '';
     function hostSawBacklog(hs) {
       return !!hs && ((hs.dropped || 0) > 0 || (hs.stall_ms || 0) >= 100 || (hs.queue_max || 0) >= 3);
     }
@@ -5139,12 +5139,26 @@
     // covers it before it counts as a freeze.
     function confirmFreezeCandidate(hs) {
       if (!freezeCandidate) return;
-      if (performance.now() - freezeCandidate.at < 2500 && hostSawBacklog(hs)) noteFreeze(freezeCandidate.gap);
+      if (performance.now() - freezeCandidate.at < 2500 && hostSawBacklog(hs)) noteFreeze(freezeCandidate.gap, 'net');
+      else if (freezeCandidate.gap < 3000) noteJitter(freezeCandidate.gap);
       freezeCandidate = null;
     }
-    function noteFreeze(ms) {
+    // Freeze causes shown in the stats panel.
+    const FREEZE_REASONS = {
+      net: 'เน็ตหน่วงแล้วเฟรมมาพร้อมกัน', drop: 'ปลายทางทิ้งเฟรมเพราะเน็ตแน่น',
+      queue: 'ตัวถอดรหัสตามไม่ทัน', error: 'ตัวถอดรหัสผิดพลาด', switch: 'สลับตัวถอดรหัส', other: 'รอ keyframe',
+    };
+    // Gaps that ended in a burst without the host reporting a backlog: network jitter. Not a
+    // freeze the host could see, so counted apart.
+    const jitterLog = []; // {at, ms}
+    function noteJitter(ms) {
       const now = performance.now();
-      freezeLog.push({ at: now, ms });
+      jitterLog.push({ at: now, ms });
+      while (jitterLog.length && now - jitterLog[0].at > FREEZE_WINDOW_MS) jitterLog.shift();
+    }
+    function noteFreeze(ms, reason = 'other') {
+      const now = performance.now();
+      freezeLog.push({ at: now, ms, reason });
       while (freezeLog.length && now - freezeLog[0].at > FREEZE_WINDOW_MS) freezeLog.shift();
     }
     function noteVideoRecv(isKey) {
@@ -5155,13 +5169,13 @@
       if (lastVideoRecvAt && now - lastVideoRecvAt > FREEZE_MIN_MS) {
         const gap = now - lastVideoRecvAt;
         gapPending = null;
-        if (isKey && (hostStats?.dropped || 0) > 0) noteFreeze(gap);
+        if (isKey && (hostStats?.dropped || 0) > 0) noteFreeze(gap, 'drop');
         else gapPending = { gap, at: now, count: 1 };
       } else if (gapPending) {
         // Three frames inside one frame interval: they were queued, not newly drawn.
         if (now - gapPending.at < frameMs) {
           if (++gapPending.count === 3) {
-            if (hostHist.slice(-2).some(hostSawBacklog)) noteFreeze(gapPending.gap);
+            if (hostHist.slice(-2).some(hostSawBacklog)) noteFreeze(gapPending.gap, 'net');
             else freezeCandidate = { gap: gapPending.gap, at: now };
             gapPending = null;
           }
@@ -5173,6 +5187,7 @@
     }
     function resetFreezeLog() {
       freezeLog.length = 0;
+      jitterLog.length = 0;
       lastVideoRecvAt = 0;
       gapPending = null;
       keyWaitSince = 0;
@@ -5486,8 +5501,19 @@
     const CSS_CURSORS = new Set(['default', 'text', 'wait', 'crosshair', 'nwse-resize', 'nesw-resize', 'ew-resize',
       'ns-resize', 'move', 'not-allowed', 'pointer', 'progress', 'help', 'none']);
 
-    function setRemoteCursorShape(shape) {
-      remoteCursorShape = CSS_CURSORS.has(shape) ? shape : '';
+    // setRemoteCursorShape takes the host's cursor: a CSS name, or for a cursor without a
+    // standard name (Linux X11 hosts) its image as base64 PNG with the hotspot. The image is
+    // only used when it is plain base64 of a modest size and the hotspot is in range, so host
+    // data can never break out of the CSS value.
+    function setRemoteCursorShape(shape, png, hx, hy) {
+      const named = CSS_CURSORS.has(shape) ? shape : '';
+      if (typeof png === 'string' && png.length > 0 && png.length <= 65536 && /^[A-Za-z0-9+/]+={0,2}$/.test(png)) {
+        const x = Number.isInteger(hx) && hx >= 0 && hx < 128 ? hx : 0;
+        const y = Number.isInteger(hy) && hy >= 0 && hy < 128 ? hy : 0;
+        remoteCursorShape = `url("data:image/png;base64,${png}") ${x} ${y}, ${named || 'default'}`;
+      } else {
+        remoteCursorShape = named;
+      }
       applyRemoteCursorShape();
     }
 
@@ -5789,9 +5815,15 @@
       const latencyMs = (video && screenRTTAvg !== null && lastDecodeAvgMs !== null)
         ? Math.round(screenRTTAvg / 2 + lastDecodeAvgMs + 500 / Math.max(15, fpsSel)) : null;
       const recentFreezes = freezeLog.filter(f => performance.now() - f.at < FREEZE_WINDOW_MS);
+      const reasonCount = {};
+      for (const f of recentFreezes) reasonCount[f.reason || 'other'] = (reasonCount[f.reason || 'other'] || 0) + 1;
+      const reasonText = Object.entries(reasonCount).map(([r, c]) => `${FREEZE_REASONS[r] || r} ${c}`).join(', ');
+      const recentJitter = jitterLog.filter(f => performance.now() - f.at < FREEZE_WINDOW_MS);
+      const jitterText = recentJitter.length
+        ? ` · เฟรมมาเป็นกลุ่ม ${recentJitter.length} ครั้ง (นานสุด ${Math.round(Math.max(...recentJitter.map(f => f.ms)))} ms)` : '';
       const freezeLine = recentFreezes.length
-        ? `นานสุด ${Math.round(Math.max(...recentFreezes.map(f => f.ms)))} ms · ${recentFreezes.length} ครั้งใน 30 วินาที`
-        : 'ไม่มีใน 30 วินาที';
+        ? `นานสุด ${Math.round(Math.max(...recentFreezes.map(f => f.ms)))} ms · ${recentFreezes.length} ครั้งใน 30 วินาที (${reasonText})${jitterText}`
+        : `ไม่มีใน 30 วินาที${jitterText}`;
       const rtt = screenRTT === null ? 'รอวัด…' : `${Math.round(screenRTT)} ms (เฉลี่ย ${Math.round(screenRTTAvg)} ms)`;
       const hostLine = hs
         ? `เข้ารหัส ${hs.enc_fps} · ส่ง ${hs.sent_fps}/${hs.target_fps} FPS · ${(hs.kbps / 1000).toFixed(1)} Mbps`
@@ -5940,10 +5972,10 @@
       clearVideoFrameQueue();
     }
 
-    function resetH264Decoder() {
+    function resetH264Decoder(reason = '') {
       if (h264Decoder) {
         vstat.resets++;
-        if (!keyWaitSince && lastVideoRecvAt) { keyWaitSince = performance.now(); keyWaitFrames = 0; }
+        if (!keyWaitSince && lastVideoRecvAt) { keyWaitSince = performance.now(); keyWaitFrames = 0; keyWaitReason = reason; }
       }
       decodeStart.clear();
       clearVideoFrameQueue();
@@ -6104,8 +6136,13 @@
         return;
       }
       h264WaitingKey = false;
-      if (h264Decoder.decodeQueueSize > 8 && !isKey) {
-        resetH264Decoder();
+      // Only a decoder that is really stuck is reset: after a short network hiccup 10-20 frames
+      // arrive at once and drain in a few milliseconds. Resetting at 8 (until v1.3.46) turned
+      // every such hiccup into a wait for a new keyframe (an encoder restart on the host, about
+      // 0.6-0.9 s of frozen picture).
+      const fpsNow = parseInt(document.getElementById('selFPS')?.value, 10) || 60;
+      if (h264Decoder.decodeQueueSize > Math.max(30, fpsNow) && !isKey) {
+        resetH264Decoder('queue');
         sendInput({ type: 'keyframe' });
         return;
       }
@@ -6143,7 +6180,7 @@
               // Only a freeze when frames kept coming that could not be shown; on a still screen
               // the keyframe simply arrives with the next change.
               const waited = performance.now() - keyWaitSince;
-              if (waited > FREEZE_MIN_MS && keyWaitFrames > 0) noteFreeze(waited);
+              if (waited > FREEZE_MIN_MS && keyWaitFrames > 0) noteFreeze(waited, keyWaitReason || 'other');
               keyWaitSince = 0;
               keyWaitFrames = 0;
             }
@@ -6157,7 +6194,7 @@
           },
           error: (err) => {
             h264Errors++;
-            resetH264Decoder();
+            resetH264Decoder('error');
             if (kind === 'h264' && softwareDecodeFailed()) {
               h264Errors = 0;
               sendInput({ type: 'keyframe' });
@@ -6407,7 +6444,7 @@
               evaluateAdaptiveBitrate(msg.stats);
             }
           } else if (msg.type === 'cursor') {
-            setRemoteCursorShape(typeof msg.shape === 'string' ? msg.shape : '');
+            setRemoteCursorShape(typeof msg.shape === 'string' ? msg.shape : '', msg.png, msg.hx, msg.hy);
           } else if (msg.type === 'info' && typeof msg.alert === 'string') {
             // Host alert that is not tied to a codec change, e.g. a UAC prompt or lock screen the
             // host cannot show ('' clears it).

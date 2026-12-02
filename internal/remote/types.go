@@ -461,8 +461,8 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 	// cursorLocal is true while the viewer draws the cursor from FrameTypeCursor reports; an empty
 	// shape hands it back to the video when that stops (codec or setting change).
 	cursorLocal := false
-	sendCursor := func(shape string) {
-		msg, _ := json.Marshal(map[string]string{"shape": shape})
+	sendCursor := func(c cursorReport) {
+		msg, _ := json.Marshal(c)
 		_ = sendFrame(protocol.FrameTypeCursor, msg)
 	}
 
@@ -488,7 +488,7 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 		st.mu.Unlock()
 
 		if cursorLocal && !localCur {
-			sendCursor("")
+			sendCursor(cursorReport{})
 		}
 		cursorLocal = localCur
 

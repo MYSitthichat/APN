@@ -37,7 +37,7 @@ func cursorShapeSupported() bool { return true }
 // watchCursorShape polls the host cursor and calls send with its CSS name whenever it changes.
 // Custom application cursors map to "default". A hidden cursor also maps to "default": Windows
 // reports the cursor hidden on PCs without a mouse, and the viewer still needs a pointer there.
-func watchCursorShape(ctx context.Context, send func(shape string)) {
+func watchCursorShape(ctx context.Context, send func(cursorReport)) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -68,7 +68,7 @@ func watchCursorShape(ctx context.Context, send func(shape string)) {
 		}
 		if shape != last {
 			last = shape
-			send(shape)
+			send(cursorReport{Shape: shape})
 		}
 		select {
 		case <-ctx.Done():
