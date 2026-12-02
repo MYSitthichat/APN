@@ -68,6 +68,10 @@ const (
 	// waylandIdleStop ends the Mutter session this long after the last video or input. While it
 	// runs, GNOME shows its remote-desktop indicator in the top bar.
 	waylandIdleStop = 45 * time.Second
+
+	// Size of the virtual monitor Mutter creates on a machine with no monitor.
+	virtualMonitorW = 1920
+	virtualMonitorH = 1080
 )
 
 // waylandReady is the helper's first line on stdout.
@@ -75,7 +79,9 @@ type waylandReady struct {
 	Node   uint32 `json:"node"`
 	Width  int    `json:"width"`
 	Height int    `json:"height"`
-	Error  string `json:"error,omitempty"`
+	// Virtual: the machine has no monitor and Mutter made a virtual one for this session.
+	Virtual bool   `json:"virtual,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // waylandInputMsg is one input event from APN to the helper.
@@ -96,6 +102,7 @@ type mutterSession struct {
 	stream     dbus.ObjectPath
 	node       uint32
 	w, h       int
+	virtual    bool
 	closedSigs chan *dbus.Signal
 }
 
@@ -118,9 +125,21 @@ func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
 	}
 	// "" = the primary monitor; cursor-mode 1 = cursor drawn into the picture.
 	var streamPath dbus.ObjectPath
+	virtual := false
 	if err := conn.Object(mutterSCName, scPath).Call(mutterSCSession+".RecordMonitor", 0, "",
 		map[string]dbus.Variant{"cursor-mode": dbus.MakeVariant(uint32(1))}).Store(&streamPath); err != nil {
-		return nil, fmt.Errorf("Mutter ScreenCast.RecordMonitor: %w", err)
+		// No monitor at all (a machine without a screen): ask Mutter for a virtual monitor. It
+		// takes the size the reader asks for (virtualMonitorW x virtualMonitorH, see
+		// startPipeWireReader) and is the desktop while the session lasts. Only then: on a
+		// machine with a monitor another RecordMonitor error must not add a phantom display.
+		if linuxMonitorConnected("/") {
+			return nil, fmt.Errorf("Mutter ScreenCast.RecordMonitor: %w", err)
+		}
+		if verr := conn.Object(mutterSCName, scPath).Call(mutterSCSession+".RecordVirtual", 0,
+			map[string]dbus.Variant{"cursor-mode": dbus.MakeVariant(uint32(1))}).Store(&streamPath); verr != nil {
+			return nil, fmt.Errorf("Mutter ScreenCast.RecordMonitor: %w; RecordVirtual: %v", err, verr)
+		}
+		virtual = true
 	}
 
 	// Mutter sends PipeWireStreamAdded during Start, so listen first. A linked screen-cast session
@@ -135,7 +154,7 @@ func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
 	if err := rd.Call(mutterRDSession+".Start", 0).Err; err != nil {
 		return nil, fmt.Errorf("Mutter RemoteDesktop.Session.Start: %w", err)
 	}
-	s := &mutterSession{conn: conn, rd: rd, stream: streamPath, closedSigs: sigs}
+	s := &mutterSession{conn: conn, rd: rd, stream: streamPath, virtual: virtual, closedSigs: sigs}
 	deadline := time.After(6 * time.Second)
 	for s.node == 0 {
 		select {
@@ -151,6 +170,10 @@ func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
 		}
 	}
 	s.w, s.h = mutterStreamSize(conn.Object(mutterSCName, streamPath))
+	if virtual && (s.w <= 0 || s.h <= 0) {
+		// A virtual monitor gets its size from the reader's format; this is the size APN asks for.
+		s.w, s.h = virtualMonitorW, virtualMonitorH
+	}
 	s.primeInputDevices()
 	return s, nil
 }
@@ -228,7 +251,7 @@ func RunWaylandCastHelper() error {
 	if err != nil {
 		return fail(err)
 	}
-	if err := out.Encode(waylandReady{Node: s.node, Width: s.w, Height: s.h}); err != nil {
+	if err := out.Encode(waylandReady{Node: s.node, Width: s.w, Height: s.h, Virtual: s.virtual}); err != nil {
 		return err
 	}
 	var stopping atomic.Bool
@@ -558,6 +581,14 @@ func waylandCaptureActive() bool {
 	default:
 		return true
 	}
+}
+
+// waylandVirtualMonitor reports that capture runs on a virtual monitor Mutter made because the
+// machine has none.
+func waylandVirtualMonitor() bool {
+	wlCast.mu.Lock()
+	defer wlCast.mu.Unlock()
+	return wlCast.cmd != nil && wlCast.ready.Virtual
 }
 
 // waylandCaptureError is why the last attempt to start Wayland capture failed ("" if none).

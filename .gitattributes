@@ -1,0 +1,4 @@
+# Signed driver package: the catalog signs these exact bytes, so git must never convert them.
+internal/vdisplay/driver/MttVDD.inf binary
+internal/vdisplay/driver/MttVDD.dll binary
+internal/vdisplay/driver/mttvdd.cat binary

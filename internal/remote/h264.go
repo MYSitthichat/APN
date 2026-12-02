@@ -34,17 +34,21 @@ var (
 // keyframeRestartCooldown limits how often a keyframe request may restart the encoder.
 const keyframeRestartCooldown = 1500 * time.Millisecond
 
-// keyframeInterval is how often every encoder emits a keyframe, in real time. It is forced by
-// timestamp (not by frame count, -g): WGC passes frames through only when the screen changes,
-// so a frame-count GOP could go tens of seconds without a keyframe.
-const keyframeInterval = 2 * time.Second
+// keyframeInterval is how often every encoder emits a keyframe, in real time: only a safety net,
+// since the transport is reliable and a lost picture is recovered by restarting the encoder (see
+// keyframeWaitGrace). It is forced by timestamp, and -g matches it in frames: WGC passes frames
+// through only when the screen changes, so a frame-count GOP alone could go tens of seconds
+// without a keyframe. Every 2 s (until v1.3.43) a 1080p keyframe of 170-285 KB, 10-25 times a
+// normal frame, held the picture back for a moment on slower uplinks; on 20 s of motion 10 s
+// instead of 2 s sent 2 keyframes instead of 10 and about 25% less data at the same quality.
+const keyframeInterval = 10 * time.Second
 
 // keyframeWaitGrace is how long a keyframe request (viewer decoder reset, dropped frames) waits
-// for the next periodic keyframe before the encoder is restarted to force one. Restarting FFmpeg
-// freezes the picture and, on some PCs, makes WGC stall; the periodic keyframe arrives within
-// keyframeInterval whenever the screen is changing. A still screen sends no frames at all, so
-// there the restart after the grace period is invisible.
-const keyframeWaitGrace = keyframeInterval + 300*time.Millisecond
+// for a keyframe already on its way before the encoder is restarted to force one. A restarted
+// NVENC encoder delivers its keyframe about 330 ms later (measured on WGC + NVENC, H.264 and
+// H.265), so the picture is back within about 0.6 s; waiting for the periodic keyframe took up to
+// 2.3 s. A still screen sends no frames at all, so there the restart is invisible.
+const keyframeWaitGrace = 300 * time.Millisecond
 
 // videoStreamEndedError reports that a working encoder delivered frames and then FFmpeg stopped
 // on its own (resolution change, display sleep, lock screen, GPU reset). The caller restarts
@@ -108,6 +112,10 @@ func WarmupH264Encoder() {
 			warmupOnce.Unlock()
 		}()
 
+		// A Linux NVIDIA driver too old for the main FFmpeg: fetch the matching build now, so the
+		// first session already encodes on the GPU.
+		bootstrap.NVENCFFmpeg()
+
 		// GNOME on Wayland: probing would start Mutter's screen cast, and GNOME would show its
 		// "screen is being shared" icon to the person at the machine while nobody is connected.
 		// The first real session finds its encoder itself.
@@ -138,6 +146,11 @@ func WarmupH264Encoder() {
 				}
 				// Never waste startup warmup caching slow GDI capture (screen may simply be locked at boot!).
 				if cand.tier == "GDI" {
+					continue
+				}
+				// Nor a CPU encoder: at boot the GPU driver may not be ready yet, and a remembered
+				// x264 would start every session on the CPU. The first session finds its encoder.
+				if isCPUEncoder(cand.name) {
 					continue
 				}
 				if cand.tier != "" && skipTier[cand.tier] {
@@ -228,6 +241,111 @@ func probeCandidateDetail(ctx context.Context, ffmpegPath string, cand encoderCa
 	srcCleanup()
 	timedOut = pctx.Err() != nil
 	return rerr == nil && len(au) > 0 && !timedOut, timedOut, errBuf.String()
+}
+
+// GPU retry schedule while a stream runs on software x264: the first try soon after the start
+// (a session that began on a remembered x264 has not tried the GPU at all), then backing off.
+// The schedule lasts for the whole stream, across encoder restarts.
+var (
+	gpuRetryFirst = 3 * time.Second
+	gpuRetryEvery = 30 * time.Second
+	gpuRetryMax   = 5 * time.Minute
+)
+
+// upgradeProbeTimeout matches the startup timeout of a real encoder start (2.6 s): a probe
+// that only works with more time would make the real start fail and fall back again.
+const upgradeProbeTimeout = 2600 * time.Millisecond
+
+// forgetCPUEncoders drops remembered software encoders, so the next stream tries the GPU first.
+func forgetCPUEncoders() {
+	cachedEncMu.Lock()
+	defer cachedEncMu.Unlock()
+	for codec, name := range cachedEncByCodec {
+		if isCPUEncoder(name) {
+			delete(cachedEncByCodec, codec)
+		}
+	}
+}
+
+// candidateIn reports whether a candidate of that name is in list.
+func candidateIn(list []encoderCandidate, name string) bool {
+	for _, c := range list {
+		if c.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// isCPUEncoder reports a software encoder candidate.
+func isCPUEncoder(name string) bool { return strings.Contains(name, "x264") }
+
+// gpuUpgradeCandidates lists the GPU encoders that rank above the CPU encoder chosen on the same
+// capture path, in preference order. Wayland candidates are left out: each probe would open
+// another Mutter screen cast next to the running one.
+func gpuUpgradeCandidates(ordered []encoderCandidate, chosen encoderCandidate) []encoderCandidate {
+	// GDI is the lock-screen / last-resort path: a GDI encoder must never be remembered as the
+	// one to start with (about 11 FPS for every later session), so it is not upgraded either.
+	if chosen.source != nil || chosen.tier == "GDI" {
+		return nil
+	}
+	var out []encoderCandidate
+	for _, c := range ordered {
+		if c.name == chosen.name {
+			break
+		}
+		if c.tier == chosen.tier && !isCPUEncoder(c.name) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+type upgradeResult struct {
+	cand  *encoderCandidate // the first candidate that delivered a frame, nil if none did
+	fails []videoFailure
+}
+
+// probeUpgrade tries the candidates in order and stops at the first one that works.
+func probeUpgrade(ctx context.Context, ffmpegPath string, list []encoderCandidate) upgradeResult {
+	var res upgradeResult
+	for _, c := range list {
+		if ctx.Err() != nil {
+			return res
+		}
+		ok, timedOut, stderr := probeCandidateDetail(ctx, ffmpegPath, c, upgradeProbeTimeout)
+		if ok {
+			cc := c
+			res.cand = &cc
+			return res
+		}
+		reason, capture := explainVideoFailure(c.tier, stderr, nil)
+		if timedOut && strings.TrimSpace(stderr) == "" {
+			reason = "เริ่มไม่ทันใน 2.6 วินาที (GPU หรือการจับภาพไม่ตอบสนอง)"
+		}
+		res.fails = append(res.fails, videoFailure{tier: c.tier, name: c.name, reason: reason, capture: capture})
+	}
+	return res
+}
+
+// mergeFailures updates the entries for the candidates in fresh in place and appends new ones,
+// so the list stays in the order candidates were first tried (preference order).
+func mergeFailures(old, fresh []videoFailure) []videoFailure {
+	out := append([]videoFailure(nil), old...)
+	for _, n := range fresh {
+		found := false
+		for i := range out {
+			if out[i].name == n.name {
+				out[i] = n
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, n)
+		}
+	}
+	return out
 }
 
 // noteCaptureStderr starts an FFmpeg upgrade when the installed build lacks Windows Graphics
@@ -413,6 +531,7 @@ func streamVideoFFmpeg(
 	}
 
 	candidates := videoEncoderCandidates(codec, fps, w, h, outW, outH, quality, drawCursor)
+	ordered := append([]encoderCandidate(nil), candidates...) // preference order, before the cached one moves up
 	// Move last known working GPU encoder for this codec to the front so opening Remote Desktop starts in <0.2s!
 	cachedEncMu.RLock()
 	fav := cachedEncByCodec[codec]
@@ -436,6 +555,13 @@ func streamVideoFFmpeg(
 	// a hybrid-GPU workstation right after a settings change) and then work normally, so while a
 	// slower capture runs it is retried in the background and the stream moves back when it works.
 	var wgcRetry *encoderCandidate
+	// Background upgrade schedule, kept across encoder restarts in this call: a keyframe restart
+	// must not start the backoff over, and a probe still running when the encoder restarts
+	// reports into the same channel instead of being lost and overlapped by a second one.
+	var upgradeNext time.Time       // zero = not scheduled yet
+	upgradeBackoff := gpuRetryEvery // after the first try at gpuRetryFirst
+	upgradeRes := make(chan upgradeResult, 1)
+	upgradeProbing := false
 
 	for i := 0; i < len(candidates); i++ {
 		cand := candidates[i]
@@ -537,8 +663,9 @@ func streamVideoFFmpeg(
 			isKey bool
 		}
 		// Half a second of frames: a keyframe burst or a short network stall is absorbed and caught
-		// up. Overflowing drops every frame until the next keyframe (up to keyframeInterval of frozen
-		// picture), so that must be left to real congestion, not to one large frame.
+		// up. Overflowing drops every frame until the next keyframe (keyframeWaitGrace plus an
+		// encoder restart of frozen picture), so that must be left to real congestion, not to one
+		// large frame.
 		frameCh := make(chan auPacket, sendQueueDepth(fps))
 		// needKeyCh tells the sender loop that frames were dropped and the viewer now waits for a keyframe.
 		needKeyCh := make(chan struct{}, 1)
@@ -608,8 +735,8 @@ func streamVideoFFmpeg(
 			}
 		}()
 
-		// A keyframe request is met by the next periodic keyframe (keyframeInterval); only when none
-		// comes within keyframeWaitGrace is the same encoder restarted, which opens with an IDR.
+		// A keyframe request is met by a keyframe already on its way; when none comes within
+		// keyframeWaitGrace the same encoder is restarted, which opens with an IDR.
 		// Replaying an old stored keyframe would jump the picture back in time and smear later
 		// delta frames.
 		launchedAt := time.Now()
@@ -646,15 +773,45 @@ func streamVideoFFmpeg(
 			displayTicker = time.NewTicker(2 * time.Second)
 			displayTick = displayTicker.C
 		}
-		var upgradeTick <-chan time.Time
-		var upgradeTicker *time.Ticker
-		upgradeRes := make(chan bool, 1)
-		upgradeProbing := false
-		upgraded := false
+		// Background upgrade: a stream on a slower path re-tries the faster one and restarts on it
+		// when it works. Two cases: WGC that only timed out, and software x264 while GPU encoders
+		// exist. x264 can be chosen because a GPU encoder failed once (at boot before the NVIDIA
+		// driver was ready, or one slow start); it was then remembered and every later session
+		// stayed on the CPU (seen at 70% CPU on a Linux host with NVENC) until APN restarted.
+		var upgradeList []encoderCandidate
+		gpuUpgrade := false
 		if wgcRetry != nil && cand.tier != "WGC" {
-			upgradeTicker = time.NewTicker(wgcRetryInterval)
-			upgradeTick = upgradeTicker.C
+			upgradeList = []encoderCandidate{*wgcRetry}
+			if upgradeNext.IsZero() {
+				upgradeNext = time.Now().Add(wgcRetryInterval)
+			}
+		} else if isCPUEncoder(cand.name) {
+			upgradeList = gpuUpgradeCandidates(ordered, cand)
+			gpuUpgrade = true
+			if upgradeNext.IsZero() {
+				upgradeNext = time.Now().Add(gpuRetryFirst)
+			}
 		}
+		var upgradeTimer *time.Timer
+		var upgradeTick <-chan time.Time
+		if len(upgradeList) > 0 {
+			upgradeTimer = time.NewTimer(max(0, time.Until(upgradeNext)))
+			upgradeTick = upgradeTimer.C
+		}
+		// nextUpgrade schedules the following probe: WGC every wgcRetryInterval, the GPU with a
+		// growing backoff, since a missing encoder fails the same way each time.
+		nextUpgrade := func() {
+			wait := wgcRetryInterval
+			if gpuUpgrade {
+				wait = upgradeBackoff
+				upgradeBackoff = min(gpuRetryMax, upgradeBackoff*2)
+			}
+			upgradeNext = time.Now().Add(wait)
+			if upgradeTimer != nil {
+				upgradeTimer.Reset(wait)
+			}
+		}
+		upgraded := false
 	streamLoop:
 		for !restart {
 			select {
@@ -663,19 +820,28 @@ func streamVideoFFmpeg(
 			case <-upgradeTick:
 				if !upgradeProbing {
 					upgradeProbing = true
-					retry := *wgcRetry
-					go func() { upgradeRes <- probeCandidate(ctx, ffmpegPath, retry, 4*time.Second) }()
+					list := upgradeList
+					go func() { upgradeRes <- probeUpgrade(ctx, ffmpegPath, list) }()
 				}
-			case ok := <-upgradeRes:
+			case res := <-upgradeRes:
 				upgradeProbing = false
-				if ok {
-					// WGC works again: remember it and restart video so the candidate loop starts with it.
+				if len(upgradeList) == 0 || (res.cand != nil && !candidateIn(upgradeList, res.cand.name)) {
+					break // a probe from before a restart that already moved to another path
+				}
+				if res.cand != nil && res.cand.tier != "GDI" {
+					// The faster path works: remember it and restart video so the candidate loop starts with it.
 					cachedEncMu.Lock()
-					cachedEncByCodec[codec] = wgcRetry.name
+					cachedEncByCodec[codec] = res.cand.name
 					cachedEncMu.Unlock()
 					ended, upgraded = true, true
 					break streamLoop
 				}
+				if gpuUpgrade && len(res.fails) > 0 {
+					// Show why the GPU is not used.
+					fails = mergeFailures(fails, res.fails)
+					stats.setFallback(fallbackReasons(fails, cand))
+				}
+				nextUpgrade()
 			case <-displayTick:
 				if cur := captureDisplayKey(); cur != "" && cur != startDisplay {
 					// The new display may have another resolution; re-probe before restarting.
@@ -713,8 +879,8 @@ func streamVideoFFmpeg(
 		if displayTicker != nil {
 			displayTicker.Stop()
 		}
-		if upgradeTicker != nil {
-			upgradeTicker.Stop()
+		if upgradeTimer != nil {
+			upgradeTimer.Stop()
 		}
 
 		_ = cmd.Process.Kill()
@@ -743,10 +909,29 @@ func streamVideoFFmpeg(
 		return cand.name, nil
 	}
 
+	if f, ok := mainFailure(fails); ok {
+		// The last candidate's error (often VAAPI on an NVIDIA machine, which has no VAAPI driver)
+		// hid why the preferred GPU encoder failed, e.g. an NVIDIA driver too old for NVENC.
+		lastErr = errors.New(f.name + ": " + f.reason)
+	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no working %s encoder found", strings.ToUpper(codec))
 	}
 	return lastEnc, lastErr
+}
+
+// mainFailure picks the failure that explains best why no encoder works: a driver too old for
+// NVENC (the user can fix that), else the first, i.e. most preferred, encoder's failure.
+func mainFailure(fails []videoFailure) (videoFailure, bool) {
+	for _, f := range fails {
+		if strings.Contains(f.reason, "driver NVIDIA") {
+			return f, true
+		}
+	}
+	if len(fails) > 0 {
+		return fails[0], true
+	}
+	return videoFailure{}, false
 }
 
 type encoderCandidate struct {
@@ -755,6 +940,9 @@ type encoderCandidate struct {
 	args []string
 	// source, when set, feeds FFmpeg's stdin (Linux Wayland: raw frames from Mutter's PipeWire stream).
 	source *candidateSource
+	// nvenc marks Linux NVENC candidates: they run on the compat FFmpeg when the NVIDIA driver is
+	// too old for the main build (bootstrap.NVENCFFmpeg).
+	nvenc bool
 }
 
 // candidateSource produces the input an FFmpeg candidate reads on stdin. start returns the read
@@ -768,6 +956,11 @@ type candidateSource struct {
 // cleanup after cmd.Wait: it stops the candidate's input source, if any.
 func startCandidate(ctx context.Context, ffmpegPath string, cand encoderCandidate, errOut io.Writer) (*exec.Cmd, io.ReadCloser, func(), error) {
 	noop := func() {}
+	if cand.nvenc {
+		if p := bootstrap.NVENCFFmpeg(); p != "" {
+			ffmpegPath = p
+		}
+	}
 	cmd := exec.CommandContext(ctx, ffmpegPath, cand.args...)
 	release := prepareCaptureCmd(cmd)
 	cmd.Stderr = errOut
@@ -823,8 +1016,8 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 	if !drawCursor {
 		cur = "0"
 	}
-	// 2-second GOP (e.g. 120 frames @ 60 FPS): balances low bandwidth with rapid packet-loss recovery!
-	gopStr := strconv.Itoa(fps * 2)
+	// GOP in frames, matching keyframeInterval (which forces the keyframe by time).
+	gopStr := strconv.Itoa(fps * int(keyframeInterval/time.Second))
 
 	// Map UI quality selector to crisp, generous VBV bitrate targets.
 	// NOTE: H.265 (HEVC) achieves equal/superior sharpness at ~60% of H.264's bitrate!
@@ -1167,8 +1360,7 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 				args: makeUnix(nv12Filter, []string{"-c:v", "hevc_videotoolbox", "-realtime", "true", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-g", gopStr, "-bf", "0"}),
 			})
 		} else {
-			nvenc := append([]string{"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-forced-idr", "1"},
-				append(append([]string{}, nvRCHEVC...), "-g", gopStr, "-bf", "0")...)
+			nvenc := linuxNVENCArgs("hevc", nvRCHEVC, gopStr)
 			vaapi := []string{"-c:v", "hevc_vaapi", "-rc_mode", "VBR", "-b:v", hevcBitrate, "-maxrate", hevcMaxRate, "-g", gopStr, "-bf", "0"}
 			list = append(list, linuxGPUCandidates("H.265 ", makeUnix, inLowLatency, inputArgs, outFlags, nv12Filter, needScale, outW, outH, nvenc, vaapi)...)
 		}
@@ -1181,8 +1373,7 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 			args: makeUnix(nv12Filter, []string{"-c:v", "h264_videotoolbox", "-realtime", "true", "-profile:v", "baseline", "-b:v", targetBitrate, "-maxrate", maxRate, "-g", gopStr, "-bf", "0"}),
 		})
 	} else {
-		nvenc := append([]string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-zerolatency", "1", "-forced-idr", "1"},
-			append(append([]string{}, nvRC...), "-g", gopStr, "-bf", "0")...)
+		nvenc := linuxNVENCArgs("h264", nvRC, gopStr)
 		vaapi := []string{"-c:v", "h264_vaapi", "-profile:v", "constrained_baseline", "-rc_mode", "CBR", "-b:v", targetBitrate, "-maxrate", maxRate, "-g", gopStr, "-bf", "0"}
 		list = append(list, linuxGPUCandidates("", makeUnix, inLowLatency, inputArgs, outFlags, nv12Filter, needScale, outW, outH, nvenc, vaapi)...)
 	}
@@ -1191,6 +1382,19 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 		args: makeUnix(yuvFilter, []string{"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline", "-x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0", "-crf", cqStr, "-maxrate", maxRate, "-bufsize", bufSize, "-g", gopStr, "-bf", "0"}),
 	})
 	return withSource(list)
+}
+
+// linuxNVENCArgs is the NVENC encoder part of a Linux command line. -delay 0 matters: without it
+// FFmpeg holds three encoded frames before writing the first one (measured on a T1000: three
+// frames, 50 ms at 60 FPS), and on a still screen the last change stays unsent.
+func linuxNVENCArgs(codec string, rc []string, gop string) []string {
+	args := []string{"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-profile:v", "baseline"}
+	if codec == "hevc" {
+		args = []string{"-c:v", "hevc_nvenc", "-preset", "p1", "-tune", "ull"}
+	}
+	args = append(args, "-zerolatency", "1", "-rc-lookahead", "0", "-delay", "0", "-forced-idr", "1")
+	args = append(args, rc...)
+	return append(args, "-g", gop, "-bf", "0")
 }
 
 // nvencQualityTarget is the NVENC constant-quality target and peak rates (H.264, HEVC) for a
@@ -1228,13 +1432,15 @@ func linuxGPUCandidates(
 	var list []encoderCandidate
 	if !needScale {
 		list = append(list, encoderCandidate{
-			name: "X11 + " + label + "NVENC GPU (GPU color)",
-			args: makeUnix("format=bgr0", nvencArgs),
+			name:  "X11 + " + label + "NVENC GPU (GPU color)",
+			args:  makeUnix("format=bgr0", nvencArgs),
+			nvenc: true,
 		})
 	}
 	list = append(list, encoderCandidate{
-		name: "X11 + " + label + "NVENC GPU",
-		args: makeUnix(nv12Filter, nvencArgs),
+		name:  "X11 + " + label + "NVENC GPU",
+		args:  makeUnix(nv12Filter, nvencArgs),
+		nvenc: true,
 	})
 
 	makeVAAPI := func(device, vf string) []string {
@@ -1252,7 +1458,13 @@ func linuxGPUCandidates(
 		gpuVF = fmt.Sprintf("format=bgr0,hwupload,scale_vaapi=w=%d:h=%d:format=nv12", outW, outH)
 		cpuVF = fmt.Sprintf("scale=%d:%d:flags=fast_bilinear,format=nv12,hwupload", outW, outH)
 	}
-	for i, dev := range vaapiRenderNodes() {
+	nodes := vaapiRenderNodes()
+	if !hasLibVA("/") {
+		// The static FFmpeg loads libva when it starts a VAAPI encoder; without it FFmpeg aborts
+		// ("_libva_so_2_tramp_resolve: Assertion"), so these candidates could never work.
+		nodes = nil
+	}
+	for i, dev := range nodes {
 		suffix := ""
 		if i > 0 {
 			suffix = " #" + strings.TrimPrefix(filepath.Base(dev), "renderD")
@@ -1263,6 +1475,21 @@ func linuxGPUCandidates(
 		)
 	}
 	return list
+}
+
+// hasLibVA reports whether libva.so.2 is installed below root ("/" on a real host): in a usual
+// library directory, or named in the dynamic linker cache (other layouts).
+func hasLibVA(root string) bool {
+	for _, dir := range []string{
+		"usr/lib/x86_64-linux-gnu", "usr/lib/aarch64-linux-gnu", "lib/x86_64-linux-gnu", "lib/aarch64-linux-gnu",
+		"usr/lib64", "usr/lib", "lib64", "lib", "usr/local/lib",
+	} {
+		if m, _ := filepath.Glob(filepath.Join(root, dir, "libva.so.2*")); len(m) > 0 {
+			return true
+		}
+	}
+	cache, err := os.ReadFile(filepath.Join(root, "etc/ld.so.cache"))
+	return err == nil && bytes.Contains(cache, []byte("libva.so.2"))
 }
 
 // vaapiRenderNodes lists DRM render nodes (/dev/dri/renderD128, ...), renderD128 first.

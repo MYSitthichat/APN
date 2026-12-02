@@ -218,6 +218,7 @@ type NodeSnapshot struct {
 	RequireApproval      bool                       `json:"require_approval"`
 	HideFromLAN          bool                       `json:"hide_from_lan"`
 	HideIP               bool                       `json:"hide_ip"`
+	VirtualDisplay       VirtualDisplayInfo         `json:"virtual_display"`
 	RelayReady           bool                       `json:"relay_ready"`
 	RelayStatus          string                     `json:"relay_status,omitempty"`
 	RendezvousSigning    string                     `json:"rendezvous_signing,omitempty"`
@@ -312,6 +313,8 @@ type Node struct {
 	rdvSig      *rdvSignState // rendezvous answer signatures (rdvverify.go)
 	secLog      securityLog   // access and security log (secevents.go)
 	gate        *udpGate      // silent UDP port (udpgate.go)
+	vdOnce      sync.Once     // virtual display controller (vdisplay.go)
+	vdCtl       *vdController
 	relay       relayHostState
 	rootCtx     context.Context
 	seq         atomic.Uint64
@@ -463,6 +466,9 @@ func (n *Node) RequestQuit() {
 		fn()
 	}
 }
+
+// updateCheckInterval is how often a running APN looks for a new version in the background.
+var updateCheckInterval = 3 * time.Hour
 
 // CheckUpdate checks the release manifest for a newer APN version.
 func (n *Node) CheckUpdate(ctx context.Context) updater.Status {
@@ -627,12 +633,21 @@ func (n *Node) StartAsync(ctx context.Context) error {
 	go n.relayHostLoop(ctx)
 	go n.presenceLoop(ctx)
 	go n.accountLoop(ctx)
+	go n.virtualDisplayLoop(ctx)
+	// Check for a new version soon after start and then regularly: APN runs for weeks, and the
+	// Update button shows a red "!" only from the result of the last check.
 	go func() {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(3 * time.Second):
-			n.CheckUpdate(ctx)
+		wait := 3 * time.Second
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				if n.updMgr != nil && !n.updMgr.Status().Updating {
+					n.CheckUpdate(ctx)
+				}
+			}
+			wait = updateCheckInterval
 		}
 	}()
 
@@ -3428,6 +3443,7 @@ func (n *Node) Snapshot() NodeSnapshot {
 		RequireApproval:      reqApproval,
 		HideFromLAN:          n.cfg.HideFromLAN,
 		HideIP:               n.cfg.HideIP,
+		VirtualDisplay:       n.virtualDisplayInfoLocked(),
 		RelayReady:           relayReady,
 		RelayStatus:          relayStatus,
 		RendezvousSigning:    n.rdvSig.Status(),

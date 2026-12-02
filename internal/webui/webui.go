@@ -506,6 +506,21 @@ func Start(ctx context.Context, opts Options) error {
 			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
 		}))
 
+		mux.HandleFunc("POST /api/peer/virtual-display", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				On bool `json:"on"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			if err := opts.Peer.SetVirtualDisplay(body.On); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
+		}))
+
 		mux.HandleFunc("GET /api/peer/security-events", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"events": opts.Peer.SecurityEvents(0)})
 		})

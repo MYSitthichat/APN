@@ -381,6 +381,16 @@
       padding: 7px 10px;
       border-radius: 9px;
     }
+    .update-dot {
+      position: absolute; top: -6px; right: -6px;
+      min-width: 17px; height: 17px; padding: 0 4px; border-radius: 999px;
+      background: #ef4444; color: #fff; font-size: 0.7rem; font-weight: 800; line-height: 17px; text-align: center;
+      box-shadow: 0 0 0 2px var(--surface);
+      animation: updPulse 2s ease-in-out infinite;
+    }
+    .update-dot[hidden] { display: none; }
+    @keyframes updPulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.15); } }
+    @media (prefers-reduced-motion: reduce) { .update-dot { animation: none; } }
 
     form.inline { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; align-items: end; }
     label { display: flex; flex-direction: column; gap: 6px; font-size: 0.8rem; font-weight: 600; color: var(--muted); }
@@ -2601,7 +2611,7 @@
     <div class="header-right">
       <div id="statusBadge" class="badge"><span class="dot"></span><span>Connecting...</span></div>
       <button id="btnSettings" class="secondary icon-btn" style="display:none" onclick="toggleSettingsDrawer(true)" title="ตั้งค่าและเครื่องมือเครือข่าย">⚙️ ตั้งค่า</button>
-      <button class="secondary icon-btn" onclick="peerCheckUpdate()" title="เช็กอัปเดตเวอร์ชันใหม่">🔄 อัปเดต</button>
+      <button id="btnUpdate" class="secondary icon-btn" style="position:relative" onclick="peerUpdateButton()" title="เช็กอัปเดตเวอร์ชันใหม่" aria-label="อัปเดต">🔄 อัปเดต<span id="updateDot" class="update-dot" hidden>!</span></button>
       <button class="secondary icon-btn" onclick="toggleThemePanel()" title="ปรับแต่งธีม">🎨 ธีม</button>
     </div>
   </header>
@@ -4094,6 +4104,36 @@
       try { await api('/api/peer/rendezvous-key/reset', { method: 'POST' }); showToast('รีเซ็ตแล้ว: คำตอบถัดไปจะบันทึกกุญแจใหม่'); } catch (err) { showToast('⚠ ' + err.message); }
       poll();
     };
+    // virtualDisplayText is the status line under the virtual display switch.
+    function virtualDisplayText(v) {
+      if (!v) return '';
+      if (v.error) return `<span style="color:var(--danger)">${esc(v.error)}</span>`;
+      if (!v.on) return 'ปิดอยู่';
+      if (v.enabled) return '<span style="color:var(--ok)">จอเสมือนเปิดอยู่ (ไม่มีจอจริง)</span>';
+      if (v.physical > 0) return `มีจอจริง ${v.physical} จอ — จอเสมือนจะเปิดเองเมื่อถอดจอ`;
+      return 'กำลังเตรียมจอเสมือน...';
+    }
+    window.peerToggleVirtualDisplay = async (el) => {
+      const on = el.checked;
+      if (on) {
+        const ok = await apnConfirm({
+          icon: '🖥',
+          title: 'เปิดจอเสมือนเมื่อไม่มีจอ',
+          message: 'APN จะติดตั้ง driver จอเสมือน (Virtual Display Driver, open source แบบ MIT ลงลายเซ็นโดย SignPath Foundation) ตอนที่เครื่องนี้ไม่มีจอจริงต่ออยู่ และเปิดจอเสมือน 1920x1080 ให้ เมื่อต่อจอจริงจะปิดจอเสมือนเองทันที ปิดตัวเลือกนี้เมื่อไหร่ APN จะถอน driver ออกให้ ต้องใช้สิทธิ์ผู้ดูแลระบบ (System Service)',
+          okText: 'เปิดจอเสมือน'
+        });
+        if (!ok) { el.checked = false; return; }
+      }
+      try {
+        await api('/api/peer/virtual-display', { method: 'POST', body: JSON.stringify({ on }) });
+        showToast(on ? '🖥 เปิดแล้ว: จะมีจอเสมือนเมื่อเครื่องนี้ไม่มีจอจริง' : 'ปิดจอเสมือนและถอน driver แล้ว');
+      } catch (err) {
+        el.checked = !on;
+        showToast('⚠ ' + err.message);
+      }
+      el.blur(); // poll() skips while an input has focus
+      poll();
+    };
     window.peerToggleHideIP = async (hide) => {
       try {
         await api('/api/peer/hide-ip', { method: 'POST', body: JSON.stringify({ hide }) });
@@ -4470,6 +4510,7 @@
       const sessions = d.active_sessions || [];
       const approvals = d.pending_approvals || [];
 
+      setUpdateMark(d.update);
       setHeaderBadge('p2p remote', d.paused ? 'PAUSED' : (d.bridge?.ready ? `พร้อมใช้งาน · 443 ✓` : `พร้อมใช้งาน · ${peers.length} Peer`), d.paused ? 'warn' : 'ok');
 
       const prevRemoteID = document.getElementById('pRemoteID')?.value || '';
@@ -4861,6 +4902,15 @@
               <label class="switch" style="margin:0"><input type="checkbox" ${d.hide_ip ? 'checked' : ''} onchange="peerToggleHideIP(this.checked)" /><span class="slider"></span></label>
             </div>
 
+            ${d.virtual_display?.supported ? `
+            <div class="side-row" title="เครื่องที่ไม่ได้ต่อจอ Windows จะวาดหน้าจอช้าหรือได้แค่ 1024x768 ทำให้รีโมตแล้วกระตุก เปิดตัวนี้แล้ว APN จะสร้างจอเสมือน 1920x1080 ให้เฉพาะตอนที่ไม่มีจอจริงต่ออยู่ และปิดเองทันทีเมื่อต่อจอจริง">
+              <div style="min-width:0">
+                <div style="font-weight:600">🖥 จอเสมือนเมื่อไม่มีจอ</div>
+                <div class="muted" style="font-size:0.7rem">${virtualDisplayText(d.virtual_display)}</div>
+              </div>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.virtual_display.on ? 'checked' : ''} onchange="peerToggleVirtualDisplay(this)" /><span class="slider"></span></label>
+            </div>` : ''}
+
             <div class="side-tile" style="padding:8px 11px;font-size:0.73rem;line-height:1.45">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
                 <span style="font-weight:700">🛡 ความปลอดภัย</span>
@@ -5000,6 +5050,136 @@
     // Per-second viewer counters for the stats panel (reset by the 1s timer).
     const vstat = { recv: 0, decoded: 0, skipped: 0, resets: 0, decodeMsSum: 0, decodeN: 0 };
     const decodeStart = new Map(); // chunk timestamp -> performance.now() at decode()
+    // Decoder choice. Some hardware decoders hold several frames before output (66 ms seen at
+    // 60 FPS: four frames) although the stream says no frame needs to wait; software decoding of
+    // these low-delay streams outputs each frame at once. After a short measurement H.264 moves
+    // to software when hardware is slow and the browser has a software H.264 decoder, and back
+    // to the mode it came from when software is no faster or fails. Once per stream.
+    const DECODE_SLOW_MS = 30, DECODE_WARMUP = 30, DECODE_SAMPLE = 120;
+    const newDecodePick = () => ({ n: 0, sum: 0, hwAvg: null, hwMode: '', swAvg: null, checking: false, done: false, note: '' });
+    let decodePick = newDecodePick();
+    function resetDecodePick() { decodePick = newDecodePick(); }
+    function switchDecoderMode(mode) {
+      h264HwAccel = mode;
+      decodePick.n = 0;
+      decodePick.sum = 0;
+      // Not from inside the decoder's own output callback.
+      setTimeout(() => { resetH264Decoder(); sendInput({ type: 'keyframe' }); }, 0);
+    }
+    function noteDecodeLatency(kind, ms) {
+      if (kind !== 'h264' || decodePick.done || decodePick.checking) return;
+      decodePick.n++;
+      if (decodePick.n <= DECODE_WARMUP) return;
+      decodePick.sum += ms;
+      if (decodePick.n < DECODE_WARMUP + DECODE_SAMPLE) return;
+      const avg = decodePick.sum / DECODE_SAMPLE;
+      if (h264HwAccel !== 'prefer-software') {
+        if (avg <= DECODE_SLOW_MS) { decodePick.done = true; return; }
+        // Ask first: some browsers have no software H.264 decoder, and switching blindly would
+        // fail into Smart JPEG.
+        const pick = decodePick;
+        pick.hwAvg = avg;
+        pick.hwMode = h264HwAccel;
+        pick.checking = true;
+        const cfg = { codec: activeDecoderCodec || 'avc1.42C028', hardwareAcceleration: 'prefer-software', optimizeForLatency: true };
+        Promise.resolve(VideoDecoder.isConfigSupported(cfg)).then((r) => r?.supported, () => false).then((ok) => {
+          if (pick !== decodePick) return; // the stream ended or restarted meanwhile
+          pick.checking = false;
+          if (ok) {
+            switchDecoderMode('prefer-software');
+          } else {
+            pick.done = true;
+            pick.note = 'nosw';
+          }
+        });
+        return;
+      }
+      decodePick.swAvg = avg;
+      decodePick.done = true;
+      if (decodePick.hwAvg !== null && avg >= decodePick.hwAvg) {
+        decodePick.note = 'swslow';
+        switchDecoderMode(decodePick.hwMode || 'prefer-hardware');
+      }
+    }
+    // softwareDecodeFailed undoes a switch to software decoding that the decoder rejected, so
+    // the stream goes back to the mode that worked instead of failing into Smart JPEG.
+    function softwareDecodeFailed() {
+      // Once only: after that the normal error ladder (and its Smart JPEG fallback) applies.
+      if (decodePick.note === 'swfail' || decodePick.hwAvg === null || h264HwAccel !== 'prefer-software') return false;
+      h264HwAccel = decodePick.hwMode || 'prefer-hardware';
+      decodePick.done = true;
+      decodePick.note = 'swfail';
+      return true;
+    }
+    function decoderModeText() {
+      const mode = h264DecoderKind === 'hevc' ? 'อัตโนมัติ'
+        : h264HwAccel === 'prefer-software' ? 'CPU' : h264HwAccel === 'prefer-hardware' ? 'ฮาร์ดแวร์' : 'อัตโนมัติ';
+      const hw = decodePick.hwAvg !== null ? Math.round(decodePick.hwAvg) : 0;
+      let why = '';
+      if (decodePick.note === 'nosw') why = ` (ฮาร์ดแวร์หน่วง ${hw} ms แต่เบราว์เซอร์นี้ถอดรหัสด้วย CPU ไม่ได้)`;
+      else if (decodePick.note === 'swfail') why = ` (ลองถอดรหัสด้วย CPU แล้วใช้ไม่ได้)`;
+      else if (decodePick.note === 'swslow') why = ` (CPU ไม่เร็วกว่า: ${decodePick.swAvg.toFixed(1)} ms)`;
+      else if (decodePick.hwAvg !== null && h264HwAccel === 'prefer-software') {
+        why = ` (ฮาร์ดแวร์หน่วง ${hw} ms${decodePick.swAvg !== null ? ` → CPU ${decodePick.swAvg.toFixed(1)} ms` : ''})`;
+      }
+      return mode + why;
+    }
+    // Freezes the viewer can see: a gap in received video that ends in a burst while the host
+    // reported a backlog (frames were held up on the way; a still screen sends nothing, and the
+    // first frames after it can also arrive together, but then the host waited for nothing),
+    // a gap that ends in a keyframe after the host dropped frames, and the wait for a keyframe
+    // after a decoder reset while frames kept arriving.
+    const FREEZE_MIN_MS = 150, FREEZE_WINDOW_MS = 30000;
+    const freezeLog = []; // {at, ms}
+    let lastVideoRecvAt = 0, gapPending = null, keyWaitSince = 0, keyWaitFrames = 0, freezeCandidate = null;
+    function hostSawBacklog(hs) {
+      return !!hs && ((hs.dropped || 0) > 0 || (hs.stall_ms || 0) >= 100 || (hs.queue_max || 0) >= 3);
+    }
+    // confirmFreezeCandidate is called with each host report: a burst waits for the report that
+    // covers it before it counts as a freeze.
+    function confirmFreezeCandidate(hs) {
+      if (!freezeCandidate) return;
+      if (performance.now() - freezeCandidate.at < 2500 && hostSawBacklog(hs)) noteFreeze(freezeCandidate.gap);
+      freezeCandidate = null;
+    }
+    function noteFreeze(ms) {
+      const now = performance.now();
+      freezeLog.push({ at: now, ms });
+      while (freezeLog.length && now - freezeLog[0].at > FREEZE_WINDOW_MS) freezeLog.shift();
+    }
+    function noteVideoRecv(isKey) {
+      const now = performance.now();
+      const fpsSel = parseInt(document.getElementById('selFPS')?.value, 10) || 60;
+      const frameMs = 1000 / Math.max(15, fpsSel);
+      if (keyWaitSince && !isKey) keyWaitFrames++;
+      if (lastVideoRecvAt && now - lastVideoRecvAt > FREEZE_MIN_MS) {
+        const gap = now - lastVideoRecvAt;
+        gapPending = null;
+        if (isKey && (hostStats?.dropped || 0) > 0) noteFreeze(gap);
+        else gapPending = { gap, at: now, count: 1 };
+      } else if (gapPending) {
+        // Three frames inside one frame interval: they were queued, not newly drawn.
+        if (now - gapPending.at < frameMs) {
+          if (++gapPending.count === 3) {
+            if (hostHist.slice(-2).some(hostSawBacklog)) noteFreeze(gapPending.gap);
+            else freezeCandidate = { gap: gapPending.gap, at: now };
+            gapPending = null;
+          }
+        } else {
+          gapPending = null;
+        }
+      }
+      lastVideoRecvAt = now;
+    }
+    function resetFreezeLog() {
+      freezeLog.length = 0;
+      lastVideoRecvAt = 0;
+      gapPending = null;
+      keyWaitSince = 0;
+      keyWaitFrames = 0;
+      freezeCandidate = null;
+    }
+    let lastDecodeAvgMs = null;  // last per-second decode time, for the latency estimate
     let hostStats = null;        // last {stats} report from the host (newer hosts only)
     let hostStatsAt = 0;
     let hostHist = [];           // last few {stats} reports, to judge load over several seconds
@@ -5089,15 +5269,19 @@
 
     // abrJudge classifies one per-second report from the host.
     // congested: frames were dropped, or frames piled up behind a write that blocked. One slow
-    //   write with a short queue is what every periodic keyframe looks like and is not counted.
+    //   write with a short queue is what a keyframe looks like and is not counted.
     // calm: nothing waited to speak of. Seconds that are neither do not count either way.
+    // Weights: dropped frames already froze the picture until a new keyframe, so they step down at
+    // once (ABR_STEP_SCORE); a backlog steps down after two seconds in a row, before the host's
+    // queue (half a second of frames) overflows and frames are dropped.
+    const ABR_STEP_SCORE = 4;
     function abrJudge(hs) {
       const fps = hs.target_fps || 60;
       const dropped = hs.dropped || 0, stall = hs.stall_ms || 0, queue = hs.queue_max || 0;
       const backlog = stall >= 150 && queue >= Math.max(6, Math.round(fps / 6));
       return {
         congested: dropped > 0 || backlog,
-        weight: dropped > 0 ? 2 : 1,
+        weight: dropped > 0 ? ABR_STEP_SCORE : 2,
         calm: dropped === 0 && stall < 60 && queue <= Math.max(3, Math.round(fps / 15)),
       };
     }
@@ -5127,9 +5311,10 @@
         abrCalmSecs = 0;
         const lower = ABR_LADDER.filter((q) => q < abrQuality).pop();
         // A step up that brought the congestion straight back is undone quickly, and the next try
-        // waits twice as long; otherwise changes are at least 12 s apart.
+        // waits twice as long; otherwise changes are at least 6 s apart (12 s until v1.3.43, which
+        // let a congested link drop frames for several seconds before the first step down).
         const failedTry = now - abrLastStepUpAt < 30000;
-        if (lower !== undefined && abrCongestScore >= 4 && now - abrLastChangeAt >= (failedTry ? 4000 : 12000)) {
+        if (lower !== undefined && abrCongestScore >= ABR_STEP_SCORE && now - abrLastChangeAt >= (failedTry ? 4000 : 6000)) {
           abrHoldSecs = failedTry ? Math.min(ABR_HOLD_MAX, abrHoldSecs * 2) : ABR_HOLD_MIN;
           abrLastStepUpAt = -Infinity;
           applyABRQuality(lower, now, `📉 เน็ตส่งภาพไม่ทัน — ลดบิตเรตชั่วคราวเป็น ${qualityLabel(lower)}`);
@@ -5505,8 +5690,15 @@
       if (st === 'running') up = '⏳ กำลังอัปเดต FFmpeg ให้รองรับ WGC เบื้องหลัง — ภาพจะสลับเป็นแบบเร็วเองเมื่อเสร็จ';
       else if (st === 'done') up = '✅ อัปเดต FFmpeg แล้ว (รองรับ WGC)';
       else if (st.startsWith('failed')) up = '⚠ อัปเดต FFmpeg ไม่สำเร็จ: ' + st.replace(/^failed:\s*/, '');
-      if (!lines && !up) return '';
-      return `<div class="ss-row"><span class="ss-k">ทางที่เร็วกว่า</span><span class="ss-v ss-fallback">${lines}${up ? `<div>${esc(up)}</div>` : ''}</span></div>`;
+      // FFmpeg build for an NVIDIA driver older than the main build needs (Linux).
+      const nc = String(hs.nvenc_compat || '');
+      const drv = hs.nvidia_driver ? ` (driver ${hs.nvidia_driver})` : '';
+      let compat = '';
+      if (nc === 'running') compat = `⏳ กำลังดาวน์โหลด FFmpeg ที่ใช้ NVENC กับ driver NVIDIA รุ่นนี้ได้${drv} — จะสลับไปเข้ารหัสด้วยการ์ดจอเองเมื่อเสร็จ ไม่ต้องอัปเดต driver`;
+      else if (nc === 'done') compat = `✅ ใช้ FFmpeg ที่รองรับ driver NVIDIA รุ่นนี้${drv}`;
+      else if (nc.startsWith('failed')) compat = `⚠ ดาวน์โหลด FFmpeg สำหรับ driver NVIDIA รุ่นนี้ไม่สำเร็จ${drv}: ` + nc.replace(/^failed:\s*/, '');
+      if (!lines && !up && !compat) return '';
+      return `<div class="ss-row"><span class="ss-k">ทางที่เร็วกว่า</span><span class="ss-v ss-fallback">${lines}${up ? `<div>${esc(up)}</div>` : ''}${compat ? `<div>${esc(compat)}</div>` : ''}</span></div>`;
     }
 
     window.startCaptureCheck = () => {
@@ -5585,6 +5777,16 @@
       const row = (k, v) => `<div class="ss-row"><span class="ss-k">${k}</span><span class="ss-v">${v}</span></div>`;
       const n = (v) => (v === null || v === undefined) ? '–' : v;
       const decodeMs = vstat.decodeN ? (vstat.decodeMsSum / vstat.decodeN).toFixed(1) + ' ms' : '–';
+      // Estimate of what this side adds up: half the round trip, decoding, and waiting for the
+      // next screen refresh. Capture and encoding on the host are not included.
+      const fpsSel = parseInt(document.getElementById('selFPS')?.value, 10) || 60;
+      if (vstat.decodeN) lastDecodeAvgMs = vstat.decodeMsSum / vstat.decodeN; // kept while the screen is still
+      const latencyMs = (video && screenRTTAvg !== null && lastDecodeAvgMs !== null)
+        ? Math.round(screenRTTAvg / 2 + lastDecodeAvgMs + 500 / Math.max(15, fpsSel)) : null;
+      const recentFreezes = freezeLog.filter(f => performance.now() - f.at < FREEZE_WINDOW_MS);
+      const freezeLine = recentFreezes.length
+        ? `นานสุด ${Math.round(Math.max(...recentFreezes.map(f => f.ms)))} ms · ${recentFreezes.length} ครั้งใน 30 วินาที`
+        : 'ไม่มีใน 30 วินาที';
       const rtt = screenRTT === null ? 'รอวัด…' : `${Math.round(screenRTT)} ms (เฉลี่ย ${Math.round(screenRTTAvg)} ms)`;
       const hostLine = hs
         ? `เข้ารหัส ${hs.enc_fps} · ส่ง ${hs.sent_fps}/${hs.target_fps} FPS · ${(hs.kbps / 1000).toFixed(1)} Mbps`
@@ -5608,9 +5810,11 @@
           ${row('เครือข่าย', esc(netLine))}
           ${video ? row('คุณภาพ', esc(abrStatusText())) : ''}
           ${row('เครื่องนี้', esc(viewLine) + (video ? ` · ถอดรหัส ${decodeMs}` : ''))}
+          ${video ? row('ความหน่วง', latencyMs === null ? 'รอวัด…' : `≈ ${latencyMs} ms (ครึ่ง RTT + ถอดรหัส + รอแสดง ไม่รวมการเข้ารหัสที่ปลายทาง)`) : ''}
+          ${video ? row('ภาพค้าง', esc(freezeLine)) : ''}
           ${row('ข้อมูลเข้า', bytesSec === null ? '–' : fmtBytes(bytesSec) + '/s')}
           ${row('เคอร์เซอร์', esc(cursorLine))}
-          ${video && activeDecoderCodec ? row('ตัวถอดรหัส', esc(activeDecoderCodec)) : ''}
+          ${video && activeDecoderCodec ? row('ตัวถอดรหัส', esc(activeDecoderCodec + ' · ' + decoderModeText())) : ''}
           ${row('Encoder', esc(hs?.encoder || screenEncoderLabel))}
           ${fallbackRows(hs)}
           ${screenHintRow(hs)}
@@ -5732,7 +5936,10 @@
     }
 
     function resetH264Decoder() {
-      if (h264Decoder) vstat.resets++;
+      if (h264Decoder) {
+        vstat.resets++;
+        if (!keyWaitSince && lastVideoRecvAt) { keyWaitSince = performance.now(); keyWaitFrames = 0; }
+      }
       decodeStart.clear();
       clearVideoFrameQueue();
       if (h264Decoder) {
@@ -5858,6 +6065,7 @@
       try { sessionStorage.setItem('apn_hevc_broken', '1'); } catch {}
       h264Errors = 0;
       h264HwAccel = 'prefer-hardware';
+      resetDecodePick();
       const reason = errMessage ? ` (${errMessage})` : '';
       const hint = /unsupported configuration|ไม่รองรับ/i.test(errMessage || '')
         ? ' — ลองปิดแล้วเปิดหน้าต่าง APN ใหม่เพื่อรีเซ็ต GPU หรือตรวจ HEVC Video Extensions'
@@ -5921,8 +6129,18 @@
             const t0 = decodeStart.get(frame.timestamp);
             if (t0 !== undefined) {
               decodeStart.delete(frame.timestamp);
-              vstat.decodeMsSum += performance.now() - t0;
+              const ms = performance.now() - t0;
+              vstat.decodeMsSum += ms;
               vstat.decodeN++;
+              noteDecodeLatency(kind, ms);
+            }
+            if (keyWaitSince) {
+              // Only a freeze when frames kept coming that could not be shown; on a still screen
+              // the keyframe simply arrives with the next change.
+              const waited = performance.now() - keyWaitSince;
+              if (waited > FREEZE_MIN_MS && keyWaitFrames > 0) noteFreeze(waited);
+              keyWaitSince = 0;
+              keyWaitFrames = 0;
             }
             // Latest-wins 1-frame latch: immediately drop any older unrendered frame so display latency
             // stays pinned at 0-16ms with zero rubber-band queue buildup or burst replay stutter!
@@ -5935,6 +6153,11 @@
           error: (err) => {
             h264Errors++;
             resetH264Decoder();
+            if (kind === 'h264' && softwareDecodeFailed()) {
+              h264Errors = 0;
+              sendInput({ type: 'keyframe' });
+              return;
+            }
             if (kind === 'hevc' && h264Errors === 1) {
               // Retry once with alternate HEVC prefix (hvc1 <-> hev1) and no-preference before stepping down!
               hevcCodecPrefix = hevcCodecPrefix === 'hvc1' ? 'hev1' : 'hvc1';
@@ -5993,6 +6216,9 @@
       screenFrames = 0;
       h264Errors = 0;
       h264HwAccel = 'prefer-hardware';
+      resetDecodePick();
+      resetFreezeLog();
+      lastDecodeAvgMs = null;
       clearScreenFallbackTimers();
       if (screenFPSTimer) { clearInterval(screenFPSTimer); screenFPSTimer = null; }
       if (screenWS) {
@@ -6172,6 +6398,7 @@
               hostStatsAt = performance.now();
               hostHist.push(msg.stats);
               if (hostHist.length > 5) hostHist.shift();
+              confirmFreezeCandidate(msg.stats);
               evaluateAdaptiveBitrate(msg.stats);
             }
           } else if (msg.type === 'cursor') {
@@ -6267,6 +6494,7 @@
           const isKey = (buf[8] & 1) === 1;
           const nal = buf.subarray(9);
           vstat.recv++;
+          noteVideoRecv(isKey);
           if (kind === 'hevc' && !(h264Decoder && h264Configured && h264DecoderKind === 'hevc')) {
             // Ask the browser about this stream's codec string before configuring the decoder; frames
             // that arrive meanwhile are kept and decoded once the answer is in (a few milliseconds).
@@ -6404,7 +6632,17 @@
         }
       }
       h264Errors = 0;
-      h264HwAccel = 'prefer-hardware';
+      // Keep software decoding when this stream measured the hardware decoder as slow: Auto
+      // Bitrate sends a new config often, and each return to hardware would be measured again.
+      if (decodePick.hwAvg === null) {
+        h264HwAccel = 'prefer-hardware';
+        resetDecodePick();
+      }
+      // The new stream starts later and may begin on a still screen: not a freeze.
+      lastVideoRecvAt = 0;
+      gapPending = null;
+      keyWaitSince = 0;
+      freezeCandidate = null;
       resetH264Decoder();
       clearScreenFallbackTimers();
       sendInput({
@@ -7582,6 +7820,31 @@
           showToast(`✓ คุณใช้ APN เวอร์ชันล่าสุดแล้ว (v${appVersion || '1.1.0'})`);
         }
       } catch (err) { showToast('⚠ ' + err.message); }
+    };
+    // Red "!" on the Update button while a newer version is ready. APN checks at start and every
+    // few hours; clicking the button then offers to install instead of checking again.
+    function setUpdateMark(u) {
+      const dot = document.getElementById('updateDot');
+      const btn = document.getElementById('btnUpdate');
+      if (!dot || !btn) return;
+      const avail = !!(u?.update_available && !u?.updating);
+      dot.hidden = !avail;
+      btn.title = avail ? `มี APN เวอร์ชันใหม่ v${u.latest_version} — กดเพื่ออัปเดต` : 'เช็กอัปเดตเวอร์ชันใหม่';
+      btn.setAttribute('aria-label', avail ? `อัปเดต (มีเวอร์ชันใหม่ v${u.latest_version})` : 'อัปเดต');
+    }
+    window.peerUpdateButton = async () => {
+      const u = lastPeerData?.update;
+      if (u?.update_available && !u?.updating) {
+        const ok = await apnConfirm({
+          icon: '⬆️',
+          title: `อัปเดต APN เป็น v${u.latest_version}`,
+          message: `ตอนนี้ใช้ v${u.current_version || appVersion} — APN จะดาวน์โหลด ตรวจลายเซ็น แล้วรีสตาร์ตเข้าเวอร์ชันใหม่ การรีโมตที่เปิดอยู่จะหลุดชั่วครู่แล้วต่อใหม่ได้`,
+          okText: '⚡ อัปเดตเลย'
+        });
+        if (ok) peerApplyUpdate();
+        return;
+      }
+      peerCheckUpdate();
     };
     let isSelfUpdating = false;
     let updateFastTimer = null;

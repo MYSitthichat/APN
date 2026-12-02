@@ -16,3 +16,6 @@ config/
 # Server secrets (SMTP password, tunnel token) for deploy/rdv-server
 .env
 *.env
+
+# The signed virtual display driver is embedded in APN (internal/vdisplay).
+!internal/vdisplay/driver/MttVDD.dll

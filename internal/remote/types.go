@@ -403,6 +403,9 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 				snap.LocalCur = st.localCursor && cursorShapeSupported() && (st.codec == "h264" || st.codec == "hevc")
 				st.mu.Unlock()
 				snap.FFmpegUpdate = bootstrap.FFmpegWGCUpgradeState()
+				if snap.NVENCCompat = bootstrap.NVENCCompatState(); snap.NVENCCompat != "" {
+					snap.NVIDIADriver = bootstrap.NVIDIADriverVersion()
+				}
 				snap.setLoad(load.Sample())
 				msg, _ := json.Marshal(map[string]any{"stats": snap})
 				_ = sendFrame(protocol.FrameTypeStats, msg)
@@ -410,14 +413,27 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 		}
 	}()
 
-	// When FFmpeg was just upgraded to a build with Windows Graphics Capture, restart video so this
-	// session moves off DXGI/GDI capture (and back to H.265 if only the old FFmpeg prevented it).
+	// When FFmpeg was just upgraded to a build with Windows Graphics Capture, or the FFmpeg for an
+	// older NVIDIA driver was installed, restart video so this session moves to the faster path
+	// (and back to H.265 if only the old FFmpeg prevented it). The channel stays closed, so a
+	// session that starts after the update already uses it and must not restart.
+	updatedBefore := false
+	select {
+	case <-bootstrap.FFmpegUpdated():
+		updatedBefore = true
+	default:
+	}
 	go func() {
+		if updatedBefore {
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-bootstrap.FFmpegUpdated():
 		}
+		// A remembered software encoder would start first again; the new FFmpeg is for the GPU.
+		forgetCPUEncoders()
 		st.mu.Lock()
 		switch {
 		case st.hevcSteppedDown && st.codec == "h264":
@@ -535,7 +551,8 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 					}
 					st.mu.Unlock()
 				}
-				if ended.ran >= videoHealthyRun {
+				if ended.ran >= videoHealthyRun || ended.upgraded {
+					// An upgrade to a faster path is not a failing encoder.
 					videoShortRuns = 0
 				} else {
 					videoShortRuns++

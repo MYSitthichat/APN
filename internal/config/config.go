@@ -101,6 +101,9 @@ type PeerConfig struct {
 	// HideIP keeps this machine's IP address from the other side: no direct UDP with internet
 	// addresses, connections go through the rendezvous relay (and, as a host, also the 443 tunnel).
 	HideIP bool `json:"hide_ip,omitempty"`
+	// VirtualDisplay gives this machine a virtual monitor while no physical one is active
+	// (Windows: the signed Virtual Display Driver, installed when this is turned on).
+	VirtualDisplay bool `json:"virtual_display,omitempty"`
 	// RendezvousKey is the rendezvous server's answer-signing key (base64 Ed25519), pinned on
 	// first use for RendezvousKeyURL when no key is built in (DefaultRendezvousKey).
 	RendezvousKey    string `json:"rendezvous_key,omitempty"`

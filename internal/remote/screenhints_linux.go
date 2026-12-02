@@ -15,5 +15,12 @@ func hostScreenHints() []string {
 	if s := getActiveLinuxSession(); s.HasUserCred && s.UID < 1000 {
 		hints = append(hints, hintLoginScreen)
 	}
-	return append(hints, linuxDisplayHints("/")...)
+	for _, h := range linuxDisplayHints("/") {
+		// No monitor is not a problem while capture runs on Mutter's virtual monitor.
+		if h == hintNoDisplay && waylandVirtualMonitor() {
+			continue
+		}
+		hints = append(hints, h)
+	}
+	return hints
 }

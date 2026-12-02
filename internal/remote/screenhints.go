@@ -53,6 +53,18 @@ func linuxDisplayHints(root string) []string {
 	return hints
 }
 
+// linuxMonitorConnected reports a DRM connector with a monitor plugged in below root. Machines
+// whose driver exposes no connectors (NVIDIA without kernel modesetting) report false.
+func linuxMonitorConnected(root string) bool {
+	conns, _ := filepath.Glob(filepath.Join(root, "sys/class/drm/card*-*"))
+	for _, c := range conns {
+		if !strings.Contains(filepath.Base(c), "Writeback") && readTrim(filepath.Join(c, "status")) == "connected" {
+			return true
+		}
+	}
+	return false
+}
+
 func readTrim(path string) string {
 	data, err := os.ReadFile(path)
 	if err != nil {

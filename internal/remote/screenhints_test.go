@@ -58,3 +58,28 @@ func TestLinuxDisplayHints(t *testing.T) {
 		})
 	}
 }
+
+func TestLinuxMonitorConnected(t *testing.T) {
+	root := t.TempDir()
+	if linuxMonitorConnected(root) {
+		t.Fatal("no connectors: nothing connected")
+	}
+	for name, status := range map[string]string{"card0-HDMI-A-1": "disconnected", "card0-Writeback-1": "connected"} {
+		d := filepath.Join(root, "sys/class/drm", name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "status"), []byte(status+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if linuxMonitorConnected(root) {
+		t.Fatal("only a disconnected port and a writeback connector")
+	}
+	d := filepath.Join(root, "sys/class/drm/card1-DP-2")
+	_ = os.MkdirAll(d, 0o755)
+	_ = os.WriteFile(filepath.Join(d, "status"), []byte("connected\n"), 0o644)
+	if !linuxMonitorConnected(root) {
+		t.Fatal("DP-2 is connected")
+	}
+}

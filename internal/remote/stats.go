@@ -98,6 +98,10 @@ type streamStatsSnapshot struct {
 	// Fallback explains why the host is not on its fastest capture/encoder path (empty when it is).
 	Fallback     []string `json:"fallback,omitempty"`
 	FFmpegUpdate string   `json:"ffmpeg_update,omitempty"` // automatic FFmpeg upgrade: running, done, failed: ...
+	// NVENCCompat is the download of the FFmpeg build for an NVIDIA driver too old for the main
+	// one (running, done, failed: ...), with the driver version it is for.
+	NVENCCompat  string `json:"nvenc_compat,omitempty"`
+	NVIDIADriver string `json:"nvidia_driver,omitempty"`
 	// Host load over the last second; nil when it cannot be measured on this host.
 	CPU       *float64 `json:"cpu,omitempty"`
 	GPU       *float64 `json:"gpu,omitempty"`
