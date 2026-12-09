@@ -217,6 +217,7 @@ type NodeSnapshot struct {
 	HasPermanentPassword bool                       `json:"has_permanent_password"`
 	RequireApproval      bool                       `json:"require_approval"`
 	HideFromLAN          bool                       `json:"hide_from_lan"`
+	KeepLockedOnConnect  bool                       `json:"keep_locked_on_connect"`
 	HideIP               bool                       `json:"hide_ip"`
 	VirtualDisplay       VirtualDisplayInfo         `json:"virtual_display"`
 	RelayReady           bool                       `json:"relay_ready"`
@@ -346,6 +347,7 @@ func NewNode(cfg *config.PeerConfig, logger *slog.Logger) (*Node, error) {
 		}
 		cfg.PairSecret = sec
 	}
+	remote.SetUnlockOnConnect(!cfg.KeepLockedOnConnect)
 	pin, err := security.GenerateDigits(6, false)
 	if err != nil {
 		return nil, err
@@ -860,6 +862,15 @@ func (n *Node) SetPermanentPassword(raw string) error {
 func (n *Node) SetRequireApproval(req bool) {
 	n.mu.Lock()
 	n.cfg.RequireApproval = req
+	n.persistConfigLocked()
+	n.mu.Unlock()
+}
+
+// SetKeepLockedOnConnect stops (or allows) unlocking a locked GNOME Wayland screen for a viewer.
+func (n *Node) SetKeepLockedOnConnect(keep bool) {
+	n.mu.Lock()
+	n.cfg.KeepLockedOnConnect = keep
+	remote.SetUnlockOnConnect(!keep)
 	n.persistConfigLocked()
 	n.mu.Unlock()
 }
@@ -3453,6 +3464,7 @@ func (n *Node) Snapshot() NodeSnapshot {
 		HasPermanentPassword: hasPerm,
 		RequireApproval:      reqApproval,
 		HideFromLAN:          n.cfg.HideFromLAN,
+		KeepLockedOnConnect:  n.cfg.KeepLockedOnConnect,
 		HideIP:               n.cfg.HideIP,
 		VirtualDisplay:       n.virtualDisplayInfoLocked(),
 		RelayReady:           relayReady,

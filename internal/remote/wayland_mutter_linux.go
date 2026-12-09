@@ -68,6 +68,9 @@ const (
 	// waylandIdleStop ends the Mutter session this long after the last video or input. While it
 	// runs, GNOME shows its remote-desktop indicator in the top bar.
 	waylandIdleStop = 45 * time.Second
+	// waylandRelockAfter: a screen APN unlocked for a viewer is locked again this long after the
+	// last video and input.
+	waylandRelockAfter = 10 * time.Second
 
 	// Size of the virtual monitor Mutter creates on a machine with no monitor.
 	virtualMonitorW = 1920
@@ -292,9 +295,14 @@ type waylandCastState struct {
 	ready   waylandReady
 	session linuxSessionEnv
 
-	failKey string
-	failAt  time.Time
-	failErr string
+	failKey   string
+	failAt    time.Time
+	failErr   string
+	failRetry time.Duration // how long a failure is remembered before the next attempt
+
+	// unlockedPath is the logind session APN unlocked for a viewer; it is locked again once
+	// the viewers have gone (see reapIdle).
+	unlockedPath dbus.ObjectPath
 
 	lastUse   time.Time // last input event or video start
 	readers   int       // running GStreamer readers (video streams)
@@ -439,12 +447,21 @@ func ensureWaylandCast() (waylandReady, linuxSessionEnv, bool) {
 			wlCast.stopLocked()
 		}
 	}
-	if wlCast.failKey == key && time.Since(wlCast.failAt) < waylandRetryAfterFailure {
+	if wlCast.failKey == key && time.Since(wlCast.failAt) < wlCast.failRetry {
 		return waylandReady{}, s, false
 	}
 	ready, err := wlCast.startLocked(s, key)
 	if err != nil {
 		wlCast.failKey, wlCast.failAt, wlCast.failErr = key, time.Now(), err.Error()
+		wlCast.failRetry = waylandRetryAfterFailure
+		if mutterInhibited(err.Error()) {
+			// The screen is locked: Mutter allows the cast again the moment it is unlocked.
+			wlCast.failRetry = time.Second
+		}
+		if !wlCast.reaperRun {
+			wlCast.reaperRun = true
+			go wlCast.reapIdle()
+		}
 		return waylandReady{}, s, false
 	}
 	wlCast.failKey, wlCast.failErr = "", ""
@@ -466,7 +483,104 @@ func (w *waylandCastState) reapIdle() {
 		if w.cmd != nil && w.readers == 0 && time.Since(w.lastUse) > waylandIdleStop {
 			w.stopLocked()
 		}
+		var relock dbus.ObjectPath
+		if w.unlockedPath != "" && w.readers == 0 && time.Since(w.lastUse) > waylandRelockAfter {
+			relock, w.unlockedPath = w.unlockedPath, ""
+		}
 		w.mu.Unlock()
+		if relock != "" {
+			// APN unlocked the screen for a viewer who has now left: lock it again, as it was.
+			_ = setSessionLocked(relock, true)
+		}
+	}
+}
+
+// mutterInhibited reports Mutter refusing a remote-desktop or screen-cast session because the
+// screen is locked.
+func mutterInhibited(err string) bool {
+	return strings.Contains(err, "Session creation inhibited")
+}
+
+// mutterAbsent reports a session bus without Mutter's remote-desktop API (another Wayland
+// compositor): only then may input fall back to X11.
+func mutterAbsent(err string) bool {
+	return strings.Contains(err, "ServiceUnknown") || strings.Contains(err, "was not provided by any")
+}
+
+// unlockOnConnect: a viewer allowed to control may unlock a locked GNOME Wayland screen (the
+// default). Locked, Mutter gives no picture at all, not even of the lock screen, so the viewer
+// could not type the password as on Windows.
+var unlockOnConnect atomic.Bool
+
+func init() { unlockOnConnect.Store(true) }
+
+// SetUnlockOnConnect turns unlocking a locked Wayland screen for a viewer on or off.
+func SetUnlockOnConnect(on bool) { unlockOnConnect.Store(on) }
+
+type unlockAllowedKey struct{}
+
+// withUnlockAllowed marks a screen session whose viewer may control the machine.
+func withUnlockAllowed(ctx context.Context, allowed bool) context.Context {
+	return context.WithValue(ctx, unlockAllowedKey{}, allowed)
+}
+
+func unlockAllowed(ctx context.Context) bool {
+	ok, _ := ctx.Value(unlockAllowedKey{}).(bool)
+	return ok && unlockOnConnect.Load()
+}
+
+// waitWaylandDesktop holds the start of video on a GNOME Wayland desktop whose screen is locked:
+// Mutter refuses the screen cast then, and the X11 fallback gives a black picture while its
+// XTEST input makes GNOME ask the person at the machine to allow remote interaction. A viewer
+// who may control the machine unlocks it (locked again after they leave); otherwise the viewer
+// is told and video starts once someone unlocks it. Other failures return nil at once and keep
+// the existing fallbacks.
+func waitWaylandDesktop(ctx context.Context, notice func(string)) error {
+	if !waylandDesktop() {
+		return nil
+	}
+	if _, ok := waylandToolsReady(); !ok {
+		return nil
+	}
+	told := ""
+	tell := func(msg string) {
+		if msg != told {
+			told = msg
+			notice(msg)
+		}
+	}
+	unlockTried := time.Time{}
+	for {
+		if _, _, ok := ensureWaylandCast(); ok {
+			return nil
+		}
+		s, _ := waylandSession()
+		path, locked, known := desktopSessionLocked(s.UID)
+		if !(known && locked) && !mutterInhibited(waylandCaptureError()) {
+			return nil
+		}
+		switch {
+		case known && locked && unlockAllowed(ctx):
+			if time.Since(unlockTried) > 5*time.Second {
+				unlockTried = time.Now()
+				if err := setSessionLocked(path, false); err == nil {
+					wlCast.mu.Lock()
+					wlCast.unlockedPath = path
+					wlCast.lastUse = time.Now()
+					wlCast.mu.Unlock()
+				}
+			}
+			tell("🔓 หน้าจอเครื่องปลายทางล็อกอยู่ กำลังปลดล็อก (จะล็อกกลับเมื่อเลิกเชื่อมต่อ)...")
+		case known && locked:
+			tell("🔒 หน้าจอเครื่องปลายทางล็อกอยู่ GNOME ไม่ส่งภาพระหว่างล็อก ภาพจะขึ้นเองเมื่อปลดล็อกที่เครื่อง")
+		default:
+			tell("⏳ GNOME ยังไม่อนุญาตให้จับภาพ กำลังลองใหม่...")
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 }
 
@@ -616,6 +730,11 @@ func sendWaylandInput(m waylandInputMsg) error {
 func applyWaylandInput(ev InputEvent) (bool, error) {
 	ready, _, ok := ensureWaylandCast()
 	if !ok {
+		// GNOME is there but refused (locked screen, or not started yet): drop the event. XTEST on
+		// Xwayland would make GNOME ask the person at the machine to allow remote interaction.
+		if waylandDesktop() && !mutterAbsent(waylandCaptureError()) {
+			return true, nil
+		}
 		return false, nil
 	}
 	w, h := ready.Width, ready.Height

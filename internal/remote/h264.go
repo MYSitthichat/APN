@@ -519,6 +519,12 @@ func streamVideoFFmpeg(
 	// Ensure any startup background warmup probe yields GPU/WGC/DXGI immediately to this live session.
 	cancelWarmup()
 
+	// GNOME on Wayland with the screen locked: wait (unlocking it when allowed) rather than fall
+	// back to an X11 capture that shows black.
+	if err := waitWaylandDesktop(ctx, func(msg string) { sendInfo(codec, "Wayland", msg) }); err != nil {
+		return "Wayland", err
+	}
+
 	w, h := ScreenSize()
 	if w <= 0 || h <= 0 {
 		w, h = 1920, 1080

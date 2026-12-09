@@ -174,6 +174,8 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	// Only a viewer allowed to control the machine may have a locked Wayland screen unlocked.
+	ctx = withUnlockAllowed(ctx, opts.AllowInput)
 
 	var writeMu sync.Mutex
 	sendFrame := func(frameType byte, payload []byte) error {

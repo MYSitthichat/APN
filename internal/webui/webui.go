@@ -482,6 +482,18 @@ func Start(ctx context.Context, opts Options) error {
 			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
 		}))
 
+		mux.HandleFunc("POST /api/peer/keep-locked", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Keep bool `json:"keep"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			opts.Peer.SetKeepLockedOnConnect(body.Keep)
+			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
+		}))
+
 		mux.HandleFunc("POST /api/peer/hide-from-lan", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				Hide bool `json:"hide"`

@@ -2,7 +2,17 @@
 
 package remote
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
+
+func waitWaylandDesktop(_ context.Context, _ func(string)) error { return nil }
+
+func withUnlockAllowed(ctx context.Context, _ bool) context.Context { return ctx }
+
+// SetUnlockOnConnect applies to GNOME on Wayland only.
+func SetUnlockOnConnect(bool) {}
 
 // Wayland capture exists only on Linux (see wayland_mutter_linux.go).
 

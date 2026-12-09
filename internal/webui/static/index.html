@@ -4891,6 +4891,12 @@
               <label class="switch" style="margin:0"><input type="checkbox" ${d.require_approval ? 'checked' : ''} onchange="peerToggleApprovalMode(this.checked)" /><span class="slider"></span></label>
             </div>
 
+            ${String(d.os || '').startsWith('linux') ? `
+            <div class="side-row" title="GNOME แบบ Wayland ไม่ส่งภาพเลยระหว่างล็อกหน้าจอ (แม้แต่หน้าล็อก) เปิดไว้: คนที่ได้สิทธิ์ควบคุมเครื่องนี้จะปลดล็อกหน้าจอให้อัตโนมัติตอนเชื่อมต่อ และหน้าจอจะล็อกกลับเมื่อเลิกเชื่อมต่อ ปิดไว้: ต้องมีคนปลดล็อกที่เครื่องก่อนจึงจะเห็นภาพ">
+              <span style="font-weight:600">🔓 ปลดล็อกจอให้คนที่ควบคุมได้ (Linux Wayland)</span>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.keep_locked_on_connect ? '' : 'checked'} onchange="peerToggleUnlockOnConnect(this.checked)" /><span class="slider"></span></label>
+            </div>` : ''}
+
             <div class="side-row" title="ไม่ประกาศรหัสเครื่อง ชื่อเครื่อง และพอร์ตให้เครื่องอื่นในวง Wi-Fi / LAN เดียวกันเห็น (เครื่องนี้ยังเห็นเครื่องอื่นได้ และยังเชื่อมต่อด้วยรหัส 9 หลักได้ตามปกติ)">
               <span style="font-weight:600">🙈 ซ่อนเครื่องนี้จาก LAN</span>
               <label class="switch" style="margin:0"><input type="checkbox" ${d.hide_from_lan ? 'checked' : ''} onchange="peerToggleHideFromLAN(this.checked)" /><span class="slider"></span></label>
@@ -7827,6 +7833,13 @@
     window.peerToggleApprovalMode = async (req) => {
       await api('/api/peer/approval-mode', { method: 'POST', body: JSON.stringify({ require_approval: req }) });
       showToast(req ? 'เปิดโหมดขออนุมัติก่อนเชื่อมต่อแล้ว' : 'ปิดโหมดขออนุมัติแล้ว');
+      poll();
+    };
+    window.peerToggleUnlockOnConnect = async (unlock) => {
+      try {
+        await api('/api/peer/keep-locked', { method: 'POST', body: JSON.stringify({ keep: !unlock }) });
+        showToast(unlock ? '🔓 คนที่ควบคุมได้จะปลดล็อกจอเครื่องนี้ตอนเชื่อมต่อ และล็อกกลับเมื่อเลิก' : '🔒 ไม่ปลดล็อกจอให้ — ต้องปลดล็อกที่เครื่องก่อนจึงจะเห็นภาพ');
+      } catch (err) { showToast('⚠ ' + err.message); }
       poll();
     };
     window.peerToggleHideFromLAN = async (hide) => {

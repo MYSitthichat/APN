@@ -221,9 +221,11 @@ func (b *internetBridge) runOnce(ctx context.Context, cfPath string, wsPort int)
 // Cloudflare Quick Tunnels can silently expire (returning HTTP 530 / Error 1033) without cloudflared
 // exiting — this watchdog detects 530/502/504 immediately and recycles cloudflared to a fresh tunnel!
 //
-// A tunnel is recycled only when Cloudflare itself answers with a dead-tunnel status, or after
-// three network errors in a row. A single DNS or network blip (or a network that filters
-// *.trycloudflare.com lookups) must not kill a working tunnel and every session riding on it.
+// A tunnel is recycled when Cloudflare itself answers with a dead-tunnel status. Network errors
+// alone (the new hostname not resolvable yet, a resolver that cached "no such name" from a too
+// early lookup, or a network that filters *.trycloudflare.com) recycle it only after they have
+// lasted netFailRecycle: a new tunnel has a new hostname with the same problem, so recycling
+// sooner only loops (seen: a new tunnel every 20 seconds) and drops every session on it.
 func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, cancelRun context.CancelFunc) {
 	hc := &http.Client{
 		Timeout: 7 * time.Second,
@@ -244,21 +246,23 @@ func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, can
 		return resp.StatusCode, nil
 	}
 
-	// Initial check 12s after start, then every 35s
+	// First check 30s after start (a lookup before the new hostname exists gets cached as
+	// "no such name" by many resolvers), then every 35s.
 	select {
 	case <-ctx.Done():
 		return
-	case <-time.After(12 * time.Second):
+	case <-time.After(bridgeProbe.first):
 	}
+	var netFailSince time.Time
 
-	ticker := time.NewTicker(35 * time.Second)
+	ticker := time.NewTicker(bridgeProbe.every)
 	defer ticker.Stop()
 
 	for {
 		code, err := probe()
 		if err != nil || tunnelDeadStatus(code) {
-			// Re-check twice, 4s apart. Recycle only if Cloudflare keeps reporting the tunnel dead,
-			// or if all three probes failed at the network level.
+			// Re-check twice, 4s apart. Recycle if Cloudflare keeps reporting the tunnel dead, or if
+			// every probe has failed at the network level for netFailRecycle.
 			netErrs, deadCodes := 0, 0
 			lastCode, lastErr := code, err
 			for attempt := 0; attempt < 3 && ctx.Err() == nil; attempt++ {
@@ -266,7 +270,7 @@ func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, can
 					select {
 					case <-ctx.Done():
 						return
-					case <-time.After(4 * time.Second):
+					case <-time.After(bridgeProbe.recheck):
 					}
 					lastCode, lastErr = probe()
 				}
@@ -280,7 +284,13 @@ func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, can
 			if ctx.Err() != nil {
 				return
 			}
-			if deadCodes >= 2 || netErrs == 3 {
+			allNet := netErrs == 3
+			if !allNet {
+				netFailSince = time.Time{}
+			} else if netFailSince.IsZero() {
+				netFailSince = time.Now()
+			}
+			if deadCodes >= 2 || (allNet && time.Since(netFailSince) >= bridgeProbe.netFailRecycle) {
 				b.logger.Warn("Internet Bridge quick tunnel is stale/dead — recycling for a fresh 443 tunnel",
 					"url", baseURL, "status", lastCode, "err", lastErr, "dead_status", deadCodes, "net_errors", netErrs)
 				b.setErr(fmt.Sprintf("ท่อ 443 เดิมหลุด (HTTP %d) กำลังสร้างท่อใหม่...", lastCode))
@@ -290,6 +300,8 @@ func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, can
 			if netErrs > 0 {
 				b.logger.Info("Internet Bridge health probe had network errors; keeping the tunnel", "url", baseURL, "net_errors", netErrs, "err", lastErr)
 			}
+		} else {
+			netFailSince = time.Time{}
 		}
 
 		select {
@@ -299,6 +311,14 @@ func (b *internetBridge) healthWatchdog(ctx context.Context, baseURL string, can
 		}
 	}
 }
+
+// bridgeProbe times the tunnel health checks (a variable for tests).
+var bridgeProbe = struct {
+	first, every, recheck time.Duration
+	// netFailRecycle is how long the tunnel's own URL must stay unreachable at the network
+	// level before it is replaced.
+	netFailRecycle time.Duration
+}{first: 30 * time.Second, every: 35 * time.Second, recheck: 4 * time.Second, netFailRecycle: 3 * time.Minute}
 
 // tunnelDeadStatus reports HTTP statuses Cloudflare returns for a quick tunnel that no longer
 // reaches this host (530 = Error 1033 tunnel gone; 502/503/504 = origin unreachable; 404 = our

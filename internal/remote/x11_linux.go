@@ -53,7 +53,7 @@ func getActiveLinuxSession() linuxSessionEnv {
 	if s.Display != "" && s.XAuthority != "" && (!s.HasUserCred || s.UID >= 1000) && time.Since(at) < 10*time.Second {
 		return s
 	}
-	if s.Display != "" && time.Since(at) < 3*time.Second {
+	if (s.Display != "" || s.WaylandDisplay != "") && time.Since(at) < 3*time.Second {
 		return s
 	}
 
@@ -121,6 +121,11 @@ func discoverLinuxSessions() []linuxSessionEnv {
 		}
 		seen[key] = len(out)
 		out = append(out, s)
+	}
+
+	// 0. logind's active Wayland session: known from sign-in on, before (or without) Xwayland.
+	if s, ok := logindWaylandEnv(); ok {
+		add(s)
 	}
 
 	// 1. Current process's own desktop environment (when launched directly inside a user's GUI session)
@@ -335,7 +340,22 @@ func discoverLinuxSessions() []linuxSessionEnv {
 	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].Priority > out[j].Priority
 	})
+	fillXwaylandDisplay(out)
 	return out
+}
+
+// fillXwaylandDisplay gives a Wayland session found through logind the X display of its user's
+// Xwayland once that runs: clipboard and X11-only tools use it.
+func fillXwaylandDisplay(out []linuxSessionEnv) {
+	if len(out) == 0 || out[0].Display != "" || out[0].WaylandDisplay == "" {
+		return
+	}
+	for _, c := range out[1:] {
+		if c.Display != "" && c.HasUserCred && c.UID == out[0].UID {
+			out[0].Display, out[0].XAuthority = c.Display, c.XAuthority
+			return
+		}
+	}
 }
 
 func desktopProcPriority(comm string) int {

@@ -98,6 +98,9 @@ type PeerConfig struct {
 	// HideFromLAN stops announcing this machine (ID, name, ports) on the local network. It still
 	// sees other machines' announcements.
 	HideFromLAN bool `json:"hide_from_lan,omitempty"`
+	// KeepLockedOnConnect: a viewer allowed to control does not unlock a locked GNOME Wayland
+	// screen (by default it does, and the screen is locked again when the viewer leaves).
+	KeepLockedOnConnect bool `json:"keep_locked_on_connect,omitempty"`
 	// HideIP keeps this machine's IP address from the other side: no direct UDP with internet
 	// addresses, connections go through the rendezvous relay (and, as a host, also the 443 tunnel).
 	HideIP bool `json:"hide_ip,omitempty"`
