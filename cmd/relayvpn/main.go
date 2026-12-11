@@ -435,7 +435,13 @@ func runPeer(args []string, logger *slog.Logger) error {
 	fmt.Println("====================================================")
 	fmt.Printf("  APN Remote & VPN (v%s)\n", appVersion)
 	fmt.Printf("  Your Device ID : %s\n", p2p.FormatDeviceID(snap.DeviceID))
-	fmt.Printf("  Temporary PIN  : %s\n", snap.TempPIN)
+	// The PIN only on a terminal someone is looking at: a service's output ends up in the
+	// journal or a log file that other accounts may read.
+	if st, err := os.Stdout.Stat(); err == nil && st.Mode()&os.ModeCharDevice != 0 {
+		fmt.Printf("  Temporary PIN  : %s\n", snap.TempPIN)
+	} else {
+		fmt.Println("  Temporary PIN  : (shown in the APN window)")
+	}
 	if cfg.UIAddr != "" {
 		fmt.Printf("  Dashboard URL  : http://%s\n", cfg.UIAddr)
 	}

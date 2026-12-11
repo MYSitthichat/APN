@@ -5,6 +5,7 @@ package remote
 import (
 	"context"
 	"errors"
+	"image"
 )
 
 func waitWaylandDesktop(_ context.Context, _ func(string)) error { return nil }
@@ -32,3 +33,5 @@ func waylandCaptureError() string { return "" }
 
 // RunWaylandCastHelper is "apn wayland-cast", which only exists on Linux.
 func RunWaylandCastHelper() error { return errors.New("wayland-cast runs only on Linux") }
+
+func captureWaylandFrame() (*image.RGBA, error) { return nil, nil }

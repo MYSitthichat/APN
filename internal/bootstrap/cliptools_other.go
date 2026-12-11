@@ -12,3 +12,6 @@ func EnsureLinuxClipboardTools(_ context.Context, _ *slog.Logger) {}
 
 // EnsureWaylandCaptureTools is a no-op outside Linux.
 func EnsureWaylandCaptureTools(_ context.Context, _ *slog.Logger) {}
+
+// WaylandCaptureToolsInstalling is always false outside Linux.
+func WaylandCaptureToolsInstalling() bool { return false }

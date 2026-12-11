@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -225,7 +224,7 @@ func safeName(n string) bool {
 
 // planPush expands the selected local files and folders. Each folder lands as a folder of the
 // same name inside remoteDir.
-func planPush(items []fileJobItem, remoteDir string) ([]fileJobPlanEntry, error) {
+func planPush(ctx context.Context, items []fileJobItem, remoteDir string) ([]fileJobPlanEntry, error) {
 	var plan []fileJobPlanEntry
 	seen := map[string]bool{}
 	for _, it := range items {
@@ -234,7 +233,7 @@ func planPush(items []fileJobItem, remoteDir string) ([]fileJobPlanEntry, error)
 			continue
 		}
 		seen[src] = true
-		st, err := os.Stat(src)
+		st, err := statAs(ctx, src)
 		if err != nil {
 			return nil, err
 		}
@@ -245,38 +244,41 @@ func planPush(items []fileJobItem, remoteDir string) ([]fileJobPlanEntry, error)
 		root := filepath.Base(src)
 		hasFile := map[string]bool{}
 		var dirs []string
-		err = filepath.WalkDir(src, func(p string, d fs.DirEntry, werr error) error {
-			if werr != nil {
-				return nil // unreadable entry: skip it, keep the rest
-			}
-			rel, _ := filepath.Rel(src, p)
-			parts := []string{root}
-			if rel != "." {
-				parts = append(parts, strings.Split(filepath.ToSlash(rel), "/")...)
-			}
-			if len(parts) > fileJobMaxDepth {
-				return filepath.SkipDir
-			}
-			if d.IsDir() {
-				dirs = append(dirs, strings.Join(parts, "/"))
+		// The whole walk runs with the caller's rights: it lists folders.
+		err = asCaller(ctx, func() error {
+			return filepath.WalkDir(src, func(p string, d fs.DirEntry, werr error) error {
+				if werr != nil {
+					return nil // unreadable entry: skip it, keep the rest
+				}
+				rel, _ := filepath.Rel(src, p)
+				parts := []string{root}
+				if rel != "." {
+					parts = append(parts, strings.Split(filepath.ToSlash(rel), "/")...)
+				}
+				if len(parts) > fileJobMaxDepth {
+					return filepath.SkipDir
+				}
+				if d.IsDir() {
+					dirs = append(dirs, strings.Join(parts, "/"))
+					return nil
+				}
+				if !d.Type().IsRegular() {
+					return nil // symlinks, devices, sockets
+				}
+				info, ierr := d.Info()
+				if ierr != nil {
+					return nil
+				}
+				if len(plan) >= fileJobMaxFiles {
+					return errors.New("โฟลเดอร์มีไฟล์มากเกินไป (เกิน 200,000 ไฟล์)")
+				}
+				dirParts := parts[:len(parts)-1]
+				for i := range dirParts {
+					hasFile[strings.Join(dirParts[:i+1], "/")] = true
+				}
+				plan = append(plan, fileJobPlanEntry{src: p, destDir: joinRemotePath(remoteDir, dirParts...), name: d.Name(), size: info.Size()})
 				return nil
-			}
-			if !d.Type().IsRegular() {
-				return nil // symlinks, devices, sockets
-			}
-			info, ierr := d.Info()
-			if ierr != nil {
-				return nil
-			}
-			if len(plan) >= fileJobMaxFiles {
-				return errors.New("โฟลเดอร์มีไฟล์มากเกินไป (เกิน 200,000 ไฟล์)")
-			}
-			dirParts := parts[:len(parts)-1]
-			for i := range dirParts {
-				hasFile[strings.Join(dirParts[:i+1], "/")] = true
-			}
-			plan = append(plan, fileJobPlanEntry{src: p, destDir: joinRemotePath(remoteDir, dirParts...), name: d.Name(), size: info.Size()})
-			return nil
+			})
 		})
 		if err != nil {
 			return nil, err
@@ -398,7 +400,7 @@ func pushFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobP
 		}
 		return nil
 	}
-	src, err := os.Open(e.src)
+	src, err := openAs(ctx, e.src)
 	if err != nil {
 		return err
 	}
@@ -437,7 +439,7 @@ func pushFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobP
 
 // pullFile fetches one remote file into localDir over a new stream.
 func pullFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobPlanEntry) error {
-	if err := os.MkdirAll(e.destDir, 0o755); err != nil {
+	if err := mkdirAllAs(ctx, e.destDir); err != nil {
 		return err
 	}
 	if e.mkdir {
@@ -466,7 +468,7 @@ func pullFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobP
 	}
 	finalPath := filepath.Join(e.destDir, e.name)
 	tmpPath := finalPath + "." + newFileJobID()[:6] + ".apnpart"
-	out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	out, err := createNewAs(ctx, tmpPath)
 	if err != nil {
 		return err
 	}
@@ -474,7 +476,7 @@ func pullFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobP
 	written, copyErr := io.CopyBuffer(countingWriter{w: out, j: j}, io.LimitReader(st, hdr.Size), buf)
 	closeErr := out.Close()
 	if copyErr != nil || closeErr != nil || written != hdr.Size {
-		_ = os.Remove(tmpPath)
+		removeAs(ctx, tmpPath)
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
@@ -485,8 +487,8 @@ func pullFile(ctx context.Context, open fileStreamOpener, j *fileJob, e fileJobP
 		}
 		return fmt.Errorf("%s: ดาวน์โหลดไม่ครบ (%d จาก %d ไบต์)", e.name, written, hdr.Size)
 	}
-	if err := os.Rename(tmpPath, finalPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := renameAs(ctx, tmpPath, finalPath); err != nil {
+		removeAs(ctx, tmpPath)
 		return err
 	}
 	return nil
@@ -499,7 +501,7 @@ func runFileJob(ctx context.Context, j *fileJob, open fileStreamOpener, items []
 	var plan []fileJobPlanEntry
 	var err error
 	if j.Direction == "push" {
-		plan, err = planPush(items, destDir)
+		plan, err = planPush(ctx, items, destDir)
 	} else {
 		plan, err = planPull(ctx, open, items, destDir)
 	}

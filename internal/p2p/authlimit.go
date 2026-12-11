@@ -28,6 +28,12 @@ type authLimiter struct {
 	globalLock  time.Time
 	sinceRotate int
 	now         func() time.Time
+
+	// Attempts being checked now (begin..release). Checking a password takes time (argon2id
+	// and the failure delay), so without counting these, many parallel connections from one
+	// address would all pass the lockout check before the first failure is recorded.
+	inflight    map[string]int
+	inflightAll int
 }
 
 // lockStrikes counts the lockouts of one source address.
@@ -48,6 +54,10 @@ const (
 	authFailDelay    = 1200 * time.Millisecond
 	maxPendingAsk    = 3
 	authLimiterKeys  = 10000
+	perKeyInflight   = 2  // password checks running at once for one source address
+	maxInflight      = 32 // ... and for all sources together
+	inflightBusyWait = 2 * time.Second
+	helloReadTimeout = 10 * time.Second // from the first stream to a complete hello
 )
 
 func newAuthLimiter() *authLimiter {
@@ -55,7 +65,48 @@ func newAuthLimiter() *authLimiter {
 		perKey:      map[string][]time.Time{},
 		lockedUntil: map[string]time.Time{},
 		strikes:     map[string]lockStrikes{},
+		inflight:    map[string]int{},
 		now:         time.Now,
+	}
+}
+
+// begin reserves a password check for key. When wait > 0 the attempt is refused (locked out,
+// or too many checks already running); otherwise release must be called once the result has
+// been recorded with fail or success. Checks running now count against the per-address limit
+// as if they failed, so parallel connections cannot get more guesses than one after another.
+// exemptGlobal skips the lock for everyone (a device whose certificate is already known).
+func (l *authLimiter) begin(key string, exemptGlobal bool) (wait time.Duration, release func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if !exemptGlobal && now.Before(l.globalLock) {
+		wait = l.globalLock.Sub(now)
+	}
+	if until := l.lockedUntil[key]; now.Before(until) && until.Sub(now) > wait {
+		wait = until.Sub(now)
+	}
+	if wait > 0 {
+		return wait, func() {}
+	}
+	running := l.inflight[key]
+	if running >= perKeyInflight || l.inflightAll >= maxInflight ||
+		len(prune(l.perKey[key], now.Add(-authWindow)))+running >= perKeyMaxFails {
+		return inflightBusyWait, func() {}
+	}
+	l.inflight[key] = running + 1
+	l.inflightAll++
+	var once sync.Once
+	return 0, func() {
+		once.Do(func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			if l.inflight[key] <= 1 {
+				delete(l.inflight, key)
+			} else {
+				l.inflight[key]--
+			}
+			l.inflightAll--
+		})
 	}
 }
 

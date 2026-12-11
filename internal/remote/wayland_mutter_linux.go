@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"io"
 	"os"
 	"os/exec"
@@ -539,14 +540,33 @@ func waitWaylandDesktop(ctx context.Context, notice func(string)) error {
 	if !waylandDesktop() {
 		return nil
 	}
-	if _, ok := waylandToolsReady(); !ok {
-		return nil
-	}
 	told := ""
 	tell := func(msg string) {
 		if msg != told {
 			told = msg
 			notice(msg)
+		}
+	}
+	sleep := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+			return nil
+		}
+	}
+	// x11grab of Xwayland is a black picture: wait for GStreamer's PipeWire source while APN
+	// installs it, and otherwise say what is missing.
+	for {
+		if _, ok := waylandToolsReady(); ok {
+			break
+		}
+		if !bootstrap.WaylandCaptureToolsInstalling() {
+			return errors.New(waylandToolsMissingMsg)
+		}
+		tell("📦 กำลังติดตั้งตัวจับภาพ Wayland (GStreamer PipeWire) ให้อัตโนมัติ ภาพจะขึ้นเมื่อติดตั้งเสร็จ...")
+		if err := sleep(); err != nil {
+			return err
 		}
 	}
 	unlockTried := time.Time{}
@@ -557,7 +577,9 @@ func waitWaylandDesktop(ctx context.Context, notice func(string)) error {
 		s, _ := waylandSession()
 		path, locked, known := desktopSessionLocked(s.UID)
 		if !(known && locked) && !mutterInhibited(waylandCaptureError()) {
-			return nil
+			// Not a lock: x11grab would still be black, so the screen falls back to tiles, whose
+			// Wayland tools (grim, spectacle) may work on other compositors.
+			return fmt.Errorf("จับภาพ Wayland ไม่ได้: %s", waylandCaptureError())
 		}
 		switch {
 		case known && locked && unlockAllowed(ctx):
@@ -576,13 +598,51 @@ func waitWaylandDesktop(ctx context.Context, notice func(string)) error {
 		default:
 			tell("⏳ GNOME ยังไม่อนุญาตให้จับภาพ กำลังลองใหม่...")
 		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Second):
+		if err := sleep(); err != nil {
+			return err
 		}
 	}
 }
+
+// captureWaylandFrame takes one frame of the screen cast (for the tiles mode, which works on
+// still images). It returns nil, nil where GNOME's API is not there, so other tools are tried.
+func captureWaylandFrame() (*image.RGBA, error) {
+	gst, ok := waylandToolsReady()
+	if !ok {
+		return nil, errors.New(waylandToolsMissingMsg)
+	}
+	ready, _, ok := ensureWaylandCast()
+	if !ok {
+		if mutterAbsent(waylandCaptureError()) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("screen cast: %s", waylandCaptureError())
+	}
+	w, h := ready.Width, ready.Height
+	if w <= 0 || h <= 0 || w > 16384 || h > 16384 {
+		return nil, fmt.Errorf("screen cast size %dx%d", w, h)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	r, cleanup, err := startPipeWireReader(ctx, gst, w, h)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	defer r.Close()
+	buf := make([]byte, w*h*4)
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return nil, fmt.Errorf("read screen cast frame: %w", err)
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for i := 0; i+3 < len(buf); i += 4 { // BGRx -> RGBA
+		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = buf[i+2], buf[i+1], buf[i], 0xff
+	}
+	return img, nil
+}
+
+// waylandToolsMissingMsg tells the viewer which packages a Wayland host lacks.
+const waylandToolsMissingMsg = "เครื่องปลายทางใช้ Wayland แต่ยังไม่มีตัวจับภาพ GStreamer PipeWire และติดตั้งให้อัตโนมัติไม่ได้ ให้รันที่เครื่องนั้น: sudo apt install gstreamer1.0-pipewire gstreamer1.0-tools"
 
 // waylandStreamSize is the size of the recorded monitor when the session is Wayland and the
 // screen cast runs (starting it if needed). ScreenSize uses it: Xwayland's root window spans all

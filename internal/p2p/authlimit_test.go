@@ -117,6 +117,64 @@ func TestAuthKeyGroupsIPv6By64(t *testing.T) {
 	}
 }
 
+// Parallel connections from one address must not get more guesses than sequential ones: checks
+// still running count against the limit, and only a few may run at once.
+func TestAuthLimiterBeginCountsRunningChecks(t *testing.T) {
+	l := newAuthLimiter()
+	const k = "203.0.113.5"
+	w1, r1 := l.begin(k, false)
+	w2, r2 := l.begin(k, false)
+	if w1 != 0 || w2 != 0 {
+		t.Fatal("first two parallel checks refused")
+	}
+	if w, _ := l.begin(k, false); w == 0 {
+		t.Fatal("third parallel check from one address allowed")
+	}
+	if w, r := l.begin("198.51.100.9", false); w != 0 {
+		t.Fatal("other address refused")
+	} else {
+		r()
+	}
+	r1()
+	r1() // release is idempotent
+	r2()
+	if l.inflight[k] != 0 || l.inflightAll != 0 {
+		t.Fatalf("running counts not released: %d %d", l.inflight[k], l.inflightAll)
+	}
+
+	// 4 recorded failures + 1 running check = the limit: a 6th parallel guess is refused.
+	for i := 0; i < perKeyMaxFails-1; i++ {
+		l.fail(k)
+	}
+	w, r := l.begin(k, false)
+	if w != 0 {
+		t.Fatal("5th attempt refused")
+	}
+	if w2, _ := l.begin(k, false); w2 == 0 {
+		t.Fatal("attempt beyond the failure limit allowed while one is running")
+	}
+	l.fail(k)
+	r()
+	if w, _ := l.begin(k, false); w < perKeyLockout-time.Second {
+		t.Fatalf("not locked out after %d failures: %v", perKeyMaxFails, w)
+	}
+}
+
+func TestAuthLimiterKnownCertSkipsGlobalLock(t *testing.T) {
+	l := newAuthLimiter()
+	for i := 0; i < globalMaxFails; i++ {
+		l.fail(authKey("10.0." + tItoa(i/250) + "." + tItoa(i%250) + ":4433"))
+	}
+	if w, _ := l.begin("192.0.2.1", false); w == 0 {
+		t.Fatal("stranger allowed during the global lock")
+	}
+	if w, r := l.begin("192.0.2.1", true); w != 0 {
+		t.Fatal("known device held by the global lock")
+	} else {
+		r()
+	}
+}
+
 func tItoa(i int) string {
 	return string(rune('0'+i/100%10)) + string(rune('0'+i/10%10)) + string(rune('0'+i%10))
 }

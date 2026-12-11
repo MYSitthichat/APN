@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"relayvpn/internal/protocol"
@@ -84,5 +85,23 @@ func TestFileTransferListUploadDownload(t *testing.T) {
 	_ = c4.Close()
 	if _, err := os.Stat(filepath.Join(tmpDir, "hello.bin")); !os.IsNotExist(err) {
 		t.Fatalf("expected file deleted, got err=%v", err)
+	}
+}
+
+func TestDeletableRefusesRootsAndRelative(t *testing.T) {
+	bad := []string{"", ".", "..", "C:", `\`, "/", "foo", `..\x`}
+	if runtime.GOOS == "windows" {
+		bad = append(bad, `C:\`, `\server\share`, `\server\share\`, `\?\C:\`)
+	} else {
+		bad = append(bad, "//")
+	}
+	for _, p := range bad {
+		if deletable(filepath.Clean(p)) == nil {
+			t.Errorf("delete of %q allowed", p)
+		}
+	}
+	ok := filepath.Join(t.TempDir(), "x")
+	if err := deletable(ok); err != nil {
+		t.Errorf("delete of %q refused: %v", ok, err)
 	}
 }

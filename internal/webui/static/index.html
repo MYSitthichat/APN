@@ -684,6 +684,43 @@
       padding: 5px 12px;
       font-size: 0.78rem;
     }
+    /* Files dropped on the remote screen, and files through the clipboard: hint and progress. */
+    .screen-drop-hint {
+      display: none;
+      position: absolute;
+      inset: 8px;
+      z-index: 7;
+      align-items: center;
+      justify-content: center;
+      border: 3px dashed var(--accent);
+      border-radius: 16px;
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
+      color: var(--text);
+      font-size: 1.05rem;
+      font-weight: 700;
+      pointer-events: none;
+    }
+    .screen-drop-hint.show { display: flex; }
+    .screen-xfer {
+      display: none;
+      position: absolute;
+      right: 12px;
+      bottom: 12px;
+      z-index: 8;
+      width: min(380px, calc(100% - 24px));
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: color-mix(in srgb, var(--surface-solid) 94%, transparent);
+      border: 1px solid var(--border-strong);
+      box-shadow: var(--shadow);
+      font-size: 0.8rem;
+    }
+    .screen-xfer.show { display: block; }
+    .screen-xfer .sx-row { display: flex; align-items: center; gap: 8px; }
+    .screen-xfer .sx-row span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
+    .screen-xfer .sx-row button { padding: 3px 9px; font-size: 0.74rem; }
+    .screen-xfer .sx-bar { height: 5px; margin: 7px 0 4px; border-radius: 3px; background: var(--border); overflow: hidden; }
+    .screen-xfer .sx-bar div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
     .screen-stats {
       position: absolute;
       top: 10px;
@@ -2825,8 +2862,8 @@
         <span id="screenMeta" class="badge" style="padding:3px 9px;font-size:0.74rem" onclick="toggleScreenStats()" title="คลิกเพื่อดูสถิติการเชื่อมต่อแบบละเอียด (เส้นทาง, RTT, FPS แต่ละขั้น)">กำลังเชื่อมต่อ...</span>
       </div>
       <div class="modal-controls" style="flex-wrap:nowrap;flex-shrink:0">
-        <button class="success icon-btn" onclick="pasteClipboardToRemote(true)" title="วางรูปแคปหน้าจอ (Win+Shift+S) หรือข้อความจากเครื่องเราลงแชทเครื่องปลายทางทันที (หรือกด Ctrl+V)">📋 วาง</button>
-        <button class="secondary icon-btn" onclick="pullClipboardFromRemote(true)" title="ดึงรูปแคปหรือข้อความจากคลิปบอร์ดเครื่องปลายทางมาวางในเครื่องเรา (กด Ctrl+C ก็ซิงค์อัตโนมัติ)">📥 ดึง</button>
+        <button class="success icon-btn" onclick="pasteClipboardToRemote(true)" title="วางรูปแคปหน้าจอ (Win+Shift+S) ข้อความ หรือไฟล์ที่คัดลอกไว้ในเครื่องเรา ลงเครื่องปลายทางทันที (หรือกด Ctrl+V) · ลากไฟล์มาวางบนหน้าจอก็ได้">📋 วาง</button>
+        <button class="secondary icon-btn" onclick="pullClipboardFromRemote(true)" title="ดึงรูปแคป ข้อความ หรือไฟล์ที่คัดลอกไว้ในเครื่องปลายทาง มาไว้ในคลิปบอร์ดเครื่องเรา (กด Ctrl+C ก็ซิงค์อัตโนมัติ)">📥 ดึง</button>
         <button class="secondary icon-btn" onclick="openActiveRemoteFiles()" title="โอนไฟล์ข้ามเครื่องแบบ 2 ฝั่ง (ฟรี 100%)">📁 ไฟล์</button>
         <button class="secondary icon-btn" onclick="toggleScreenStats()" title="สถิติการเชื่อมต่อ: เส้นทาง, RTT, FPS ต้นทาง/ปลายทาง และจุดที่ทำให้กระตุก">📊</button>
         <button id="btnRemoteSettings" class="secondary icon-btn" onclick="toggleRemoteSettingsPop()" title="ตั้งค่าภาพ FPS, เมาส์, ภาษา และปุ่มลัด">⚙️ ตั้งค่า</button>
@@ -2918,6 +2955,17 @@
       <div id="screenStats" class="screen-stats" aria-live="off"></div>
       <div id="screenBlackAdvice" class="screen-black-advice" role="status"></div>
       <div id="screenPlaceholder" class="screen-placeholder">⏳ กำลังเชื่อมต่อหน้าจอปลายทาง...</div>
+      <div id="screenDropHint" class="screen-drop-hint">📂 ปล่อยเพื่อส่งไฟล์ไปวางตรงนั้นบนเครื่องปลายทาง</div>
+      <div id="screenXfer" class="screen-xfer" role="status">
+        <div class="sx-row">
+          <span id="screenXferLabel"></span>
+          <button id="screenXferAction" class="success" style="display:none"></button>
+          <button id="screenXferCancel" class="secondary" style="display:none">ยกเลิก</button>
+          <button class="secondary icon-btn" onclick="hideScreenXfer()" title="ซ่อน">✕</button>
+        </div>
+        <div class="sx-bar"><div id="screenXferProg"></div></div>
+        <div id="screenXferStats" class="muted"></div>
+      </div>
       <canvas id="remoteVideoCanvas" tabindex="0" style="display:none"></canvas>
       <canvas id="remoteCanvas" tabindex="0" style="display:none"></canvas>
     </div>
@@ -3030,6 +3078,7 @@
           <div class="ft-pane-title">
             <div class="ft-pane-badge"><span id="remotePaneTitle">🌐 เครื่องปลายทาง (Remote)</span></div>
             <span id="filesCountInfo" class="ft-count-pill">-</span>
+            <span id="remoteRightsInfo" class="ft-count-pill" style="display:none"></span>
           </div>
           <div id="filesShortcuts" class="ft-shortcuts"></div>
           <form class="ft-path-row" onsubmit="event.preventDefault(); loadRemoteDir(document.getElementById('filesPathInput').value);">
@@ -4055,14 +4104,30 @@
       const where = secRemote(e.remote_addr);
       switch (e.kind) {
         case 'incoming': return `🟢 ${who} เชื่อมต่อเข้าเครื่องนี้${where ? (String(e.remote_addr).startsWith('relay:') ? ' ' : ' จาก ') + where : ''}${e.transport ? ' · ' + e.transport : ''}`;
-        case 'refused': return `⛔ ปฏิเสธ ${who}${where ? ' (' + where + ')' : ''}: ${e.detail || ''}`;
-        case 'locked_out': return `🔒 ล็อก ${where || who} ชั่วคราว เพราะใส่รหัสผิดหลายครั้ง (รอ ${e.detail || ''})`;
+        case 'refused': return `⛔ ปฏิเสธ ${who}${where ? ' (' + where + ')' : ''}: ${e.detail || ''}${e.count > 1 ? ` (×${e.count} ครั้ง)` : ''}`;
+        case 'locked_out': return `🔒 ล็อก ${where || who} ชั่วคราว เพราะใส่รหัสผิดหลายครั้ง (รอ ${e.detail || ''})${e.count > 1 ? ` ×${e.count} ครั้ง` : ''}`;
         case 'fingerprint': return `⚠ ใบรับรองของ ${who} ไม่ตรงกับที่เคยเชื่อมต่อ: อาจมีคนปลอมตัว หรือเครื่องนั้นเพิ่งติดตั้งใหม่ (ไม่ได้ส่งรหัสผ่านไป)`;
         case 'downgrade': return '⚠ มีความพยายามบังคับให้ทางสำรอง 443 ไม่เข้ารหัสปลายทาง (อาจมีคนดักกลางทาง) จึงไม่เชื่อมต่อ';
         case 'rendezvous_key': return '⚠ Rendezvous Server แสดงกุญแจเซ็นที่ไม่ตรงกับที่บันทึกไว้: อาจมีคนปลอมเป็นเซิร์ฟเวอร์ (ไม่ได้ใช้คำตอบนั้น)';
         case 'rendezvous_sign': return '⚠ คำตอบจาก Rendezvous Server ไม่มีลายเซ็นที่ถูกต้อง: อาจมีคนดักกลางทาง (ไม่ได้ใช้คำตอบนั้น)';
+        case 'screen': return `🖥 ${who} เปิดหน้าจอเครื่องนี้ (${e.detail === 'control' ? 'ควบคุมได้' : 'ดูอย่างเดียว'})`;
+        case 'terminal': return `💻 ${who} เปิด Terminal บนเครื่องนี้${String(e.detail || '').startsWith('as ') ? ` (สิทธิ์ผู้ใช้ ${String(e.detail).slice(3)})` : ''}`;
+        case 'session_end': {
+          const what = String(e.detail || '').startsWith('terminal') ? 'Terminal' : 'หน้าจอ';
+          return `⏹ ${who} เลิกใช้${what} (นาน ${secDuration(e.duration_s || 0)})`;
+        }
+        case 'file': {
+          const act = { download: '⬇ ดึงไฟล์ออกจากเครื่องนี้', upload: '⬆ ส่งไฟล์เข้าเครื่องนี้', mkdir: '📁 สร้างโฟลเดอร์', delete: '🗑 ลบ' }[e.detail] || e.detail;
+          const size = e.bytes ? ` (${fmtBytes(e.bytes)})` : '';
+          return `${act}: ${e.path || ''}${size} — ${who}${e.error ? ' · ไม่สำเร็จ: ' + e.error : ''}`;
+        }
       }
       return `${e.kind} ${e.detail || ''}`;
+    }
+    function secDuration(s) {
+      if (s < 60) return `${s} วินาที`;
+      const m = Math.round(s / 60);
+      return m < 60 ? `${m} นาที` : `${Math.floor(m / 60)} ชม. ${m % 60} นาที`;
     }
     function secTime(t) {
       try { return new Date(t).toLocaleString('th-TH', { hour12: false }); } catch { return t; }
@@ -4071,7 +4136,7 @@
       const ev = d.security_events || [];
       const top = ev.length ? ev[0].seq : 0;
       if (secSeenSeq === null) { secSeenSeq = top; return; }
-      const fresh = ev.filter(e => e.seq > secSeenSeq && e.kind !== 'refused').reverse();
+      const fresh = ev.filter(e => e.seq > secSeenSeq && !['refused', 'file', 'session_end', 'screen'].includes(e.kind)).reverse();
       secSeenSeq = Math.max(secSeenSeq, top);
       for (const e of fresh) showToast(secEventText(e));
     }
@@ -4088,12 +4153,29 @@
       const rows = ev.map(e => `<div style="padding:7px 9px;border-radius:8px;background:var(--surface-2);font-size:0.78rem;line-height:1.4;${secWarnKinds.includes(e.kind) || e.kind === 'locked_out' ? 'border-left:3px solid #f59e0b' : ''}">
           <div class="muted" style="font-size:0.7rem">${esc(secTime(e.time))}</div>
           <div>${esc(secEventText(e))}</div></div>`).join('');
-      body.innerHTML = `<div style="display:grid;gap:6px;max-height:55vh;overflow:auto">${rows || '<div class="muted">ยังไม่มีเหตุการณ์</div>'}</div>
+      const actOn = lastPeerData ? lastPeerData.activity_log !== false : true;
+      body.innerHTML = `<label class="side-row" style="margin:0 0 8px;cursor:pointer" title="บันทึกว่าเครื่องที่เข้ามาเปิดหน้าจอ / Terminal นานแค่ไหน และดึง ส่ง ลบไฟล์อะไรบนเครื่องนี้ เก็บไว้ 30 วันในเครื่องนี้เท่านั้น (เฉพาะผู้ดูแลระบบอ่านได้) ปิดแล้วจะลบบันทึกกิจกรรมเดิมด้วย ส่วนการเชื่อมต่อและคำเตือนความปลอดภัยยังบันทึกต่อ">
+          <span style="font-weight:600;font-size:0.8rem">📜 บันทึกกิจกรรม (หน้าจอ, Terminal, ไฟล์) 30 วัน</span>
+          <span class="switch" style="margin:0"><input type="checkbox" ${actOn ? 'checked' : ''} onchange="setActivityLog(this.checked)" /><span class="slider"></span></span>
+        </label>
+        <div style="display:grid;gap:6px;max-height:55vh;overflow:auto">${rows || '<div class="muted">ยังไม่มีเหตุการณ์</div>'}</div>
         <div class="apn-dialog-actions" style="justify-content:space-between">
           <button type="button" class="secondary" style="color:var(--danger)" onclick="clearSecurityLog()">ล้างประวัติ</button>
           <button type="button" onclick="closeSecurityLog()">ปิด</button>
         </div>`;
     }
+    window.setActivityLog = async (on) => {
+      if (!on) {
+        const ok = await apnConfirm({ title: 'ปิดบันทึกกิจกรรม?', message: 'บันทึกว่าใครเปิดหน้าจอ Terminal และไฟล์อะไรบนเครื่องนี้จะถูกลบ และจะไม่บันทึกต่อ (การเชื่อมต่อและคำเตือนความปลอดภัยยังบันทึกอยู่)', okText: 'ปิดบันทึก', tone: 'danger' });
+        if (!ok) { await renderSecurityLog(); return; }
+      }
+      try {
+        await api('/api/peer/activity-log', { method: 'POST', body: JSON.stringify({ on }) });
+        if (lastPeerData) lastPeerData.activity_log = on;
+        showToast(on ? '📜 เปิดบันทึกกิจกรรมแล้ว' : 'ปิดบันทึกกิจกรรมแล้ว');
+      } catch (err) { showToast('⚠ ' + err.message); }
+      await renderSecurityLog();
+    };
     window.clearSecurityLog = async () => {
       const ok = await apnConfirm({ title: 'ล้างประวัติการเข้าถึง?', message: 'ประวัติการเข้าถึงและเหตุการณ์ความปลอดภัยทั้งหมดในเครื่องนี้จะถูกลบ', okText: 'ล้างประวัติ', tone: 'danger' });
       if (!ok) return;
@@ -4608,7 +4690,7 @@
             <div class="saved-card-actions">
               ${cp ? `
                 <button class="success" style="flex:1;min-width:0;padding:7px 9px;font-size:0.81rem" onclick="openRemoteScreen(${jsArg(cp.id)},${jsArg(cp.name)},${!!cp.capabilities?.has_ffmpeg})">🖥 เปิดหน้าจอ</button>
-                <button class="secondary icon-btn" style="padding:6px 9px" title="${cp.capabilities?.allow_files ? 'โอนไฟล์ข้ามเครื่อง (P2P ฟรี 100%)' : 'เครื่องปลายทางต้องอัปเดตเป็น v1.2.7 เพื่อใช้โอนไฟล์'}" onclick="openRemoteFiles(${jsArg(cp.id)},${jsArg(cp.name)},${!!cp.capabilities?.allow_files})">📁</button>
+                <button class="secondary icon-btn" style="padding:6px 9px" title="${cp.capabilities?.allow_files ? 'โอนไฟล์ข้ามเครื่อง (P2P ฟรี 100%)' : 'เครื่องปลายทางปิดการโอนไฟล์ไว้'}" onclick="openRemoteFiles(${jsArg(cp.id)},${jsArg(cp.name)},${!!cp.capabilities?.allow_files})">📁</button>
                 <button class="secondary icon-btn" style="padding:6px 9px" title="เปิด Terminal" onclick="openRemoteShell(${jsArg(cp.id)},${jsArg(cp.name)})">💻</button>
                 <button class="danger icon-btn" style="padding:6px 9px" title="ตัดการเชื่อมต่อ" onclick="peerDisconnect(${jsArg(cp.id)})">✕</button>
               ` : (sp.has_saved_password ? `
@@ -4885,6 +4967,24 @@
               <label class="switch" style="margin:0"><input type="checkbox" ${d.vpn?.enabled ? 'checked' : ''} onchange="peerToggleVPN(this.checked)" /><span class="slider"></span></label>
             </div>
             ${d.vpn?.last_error ? `<div class="err" style="font-size:0.73rem;margin-top:-4px">${esc(d.vpn.last_error)}</div>` : ''}
+
+            <div class="muted" style="font-size:0.74rem;margin:8px 0 2px">สิ่งที่เครื่องอื่นทำบนเครื่องนี้ได้ (หลังใส่รหัสผ่านถูก)</div>
+            <div class="side-row" title="ให้เครื่องอื่นเห็นหน้าจอของเครื่องนี้">
+              <span style="font-weight:600">🖥 ดูหน้าจอ</span>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.permissions?.allow_screen ? 'checked' : ''} onchange="peerSetPermission('allow_screen', this.checked)" /><span class="slider"></span></label>
+            </div>
+            <div class="side-row" title="ให้เครื่องอื่นใช้เมาส์ คีย์บอร์ด และ clipboard ของเครื่องนี้ ปิดไว้ = ดูหน้าจออย่างเดียว (โอนไฟล์ไม่ได้ด้วย)">
+              <span style="font-weight:600">🖱 ควบคุมเมาส์และคีย์บอร์ด</span>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.permissions?.allow_input ? 'checked' : ''} onchange="peerSetPermission('allow_input', this.checked)" /><span class="slider"></span></label>
+            </div>
+            <div class="side-row" title="ให้เครื่องอื่นอ่าน เขียน และลบไฟล์บนเครื่องนี้ (ต้องเปิดการควบคุมด้วย)">
+              <span style="font-weight:600;${d.permissions?.allow_input ? '' : 'opacity:.55'}">📁 โอนไฟล์</span>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.permissions?.allow_files ? 'checked' : ''} ${d.permissions?.allow_input ? '' : 'disabled'} onchange="peerSetPermission('allow_files', this.checked)" /><span class="slider"></span></label>
+            </div>
+            <div class="side-row" title="Terminal ของ APN ทำงานด้วยสิทธิ์สูงสุดของเครื่อง (SYSTEM / root) เมื่อคนที่ลงชื่อเข้าใช้หน้าจอเป็นผู้ดูแลระบบ ถ้าเป็นผู้ใช้ทั่วไปจะได้แค่สิทธิ์ของผู้ใช้คนนั้น ระหว่างที่อยู่หน้าลงชื่อเข้าใช้จะเปิดไม่ได้ เปิดเฉพาะตอนต้องใช้">
+              <span style="font-weight:600">💻 Terminal <span class="muted" style="font-weight:400;font-size:0.72rem">(สิทธิ์ ${String(d.os || '').startsWith('windows') ? 'SYSTEM' : 'root'} หรือผู้ใช้หน้าจอ)</span></span>
+              <label class="switch" style="margin:0"><input type="checkbox" ${d.permissions?.allow_shell ? 'checked' : ''} onchange="peerSetPermission('allow_shell', this.checked)" /><span class="slider"></span></label>
+            </div>
 
             <div class="side-row">
               <span style="font-weight:600">🔒 ขออนุมัติก่อนเข้าควบคุม</span>
@@ -6787,6 +6887,11 @@
             method: 'POST',
             body: JSON.stringify({ peer_id: activeScreenTarget.agentId, auto_paste: !!autoPaste })
           });
+          if (res && res.ok && res.files) {
+            // Files copied here: they are sent over first, then pasted there.
+            await pasteLocalFilesToRemote();
+            return true;
+          }
           if (res && res.ok) {
             if (!fallbackToRemoteCtrlV || res.kind === 1) {
               showToast(res.kind === 1
@@ -6875,10 +6980,11 @@
       if (clipSyncInFlight) return clipSyncInFlight;
       if (!force && now - clipSyncLastAt < 700) return Promise.resolve(false);
       clipSyncLastAt = now;
+      // Resolves to the answer ({pushed, files}) or false; files > 0 means files are copied here.
       clipSyncInFlight = api('/api/peer/clipboard/sync', {
         method: 'POST',
         body: JSON.stringify({ peer_id: activeScreenTarget.agentId })
-      }).then(res => !!res?.pushed).catch(() => false).finally(() => { clipSyncInFlight = null; });
+      }).catch(() => false).finally(() => { clipSyncInFlight = null; });
       return clipSyncInFlight;
     };
     let clipPullTimer = null;
@@ -6901,6 +7007,11 @@
           method: 'POST',
           body: JSON.stringify({ peer_id: activeScreenTarget.agentId })
         });
+        if (res && res.ok && res.kind === 4) {
+          // Files copied there (📥 ดึง counts as asking for them).
+          if (res.unchanged || !res.files) return true;
+          return fetchRemoteClipFiles(res.files, notify);
+        }
         if (res && res.ok) {
           if (notify) {
             showToast(res.kind === 1
@@ -6915,28 +7026,305 @@
       return false;
     };
 
-    // Allow dragging an image directly onto the Remote Desktop screen to paste it into remote chat!
-    const screenStageEl = document.getElementById('screenStage');
-    screenStageEl.addEventListener('dragover', (e) => {
-      if (document.getElementById('screenModal').classList.contains('open')) {
-        e.preventDefault();
-      }
-    });
-    screenStageEl.addEventListener('drop', async (e) => {
-      if (!document.getElementById('screenModal').classList.contains('open')) return;
-      const files = Array.from(e.dataTransfer?.files || []);
-      const imgFile = files.find(f => f.type.startsWith('image/'));
-      if (!imgFile) return;
-      e.preventDefault();
+    // ---- Files onto the remote screen (drag and drop) and files through the clipboard ----
+    // Progress card in the corner of the remote screen.
+    let screenXferJobTimer = null;
+    function showScreenXfer(label, opts = {}) {
+      const box = document.getElementById('screenXfer');
+      if (!box) return;
+      document.getElementById('screenXferLabel').textContent = label;
+      document.getElementById('screenXferStats').textContent = opts.stats || '';
+      const prog = document.getElementById('screenXferProg');
+      prog.parentElement.style.display = opts.pct == null ? 'none' : '';
+      if (opts.pct != null) prog.style.width = `${Math.max(3, Math.min(100, opts.pct))}%`;
+      const act = document.getElementById('screenXferAction');
+      act.style.display = opts.action ? '' : 'none';
+      if (opts.action) { act.textContent = opts.action.text; act.onclick = opts.action.fn; }
+      const cancel = document.getElementById('screenXferCancel');
+      cancel.style.display = opts.cancel ? '' : 'none';
+      cancel.disabled = false;
+      cancel.textContent = 'ยกเลิก';
+      if (opts.cancel) cancel.onclick = () => { cancel.disabled = true; cancel.textContent = 'กำลังยกเลิก...'; opts.cancel(); };
+      box.classList.add('show');
+    }
+    window.hideScreenXfer = () => {
+      document.getElementById('screenXfer')?.classList.remove('show');
+    };
+    function xferStats(st) {
+      const pct = st.total > 0 ? Math.round((st.bytes / st.total) * 100) : 0;
+      return `${st.done || 0}/${st.files || 0} ไฟล์ · ${fmtBytes(st.bytes)} / ${fmtBytes(st.total)}${st.bytes_per_sec > 0 ? ` · ${fmtBytes(st.bytes_per_sec)}/s` : ''}` + (pct ? ` · ${pct}%` : '');
+    }
+    // Shows a backend transfer job (files through the clipboard) until stopJobXfer.
+    function watchJobXfer(jobId, label) {
+      stopJobXfer();
+      const cancel = () => api('/api/peer/files/cancel', { method: 'POST', body: JSON.stringify({ job_id: jobId }) }).catch(() => {});
+      showScreenXfer(label, { pct: 2, stats: 'กำลังเตรียมรายการไฟล์...', cancel });
+      screenXferJobTimer = setInterval(async () => {
+        try {
+          const st = await api(`/api/peer/files/job?id=${encodeURIComponent(jobId)}`);
+          showScreenXfer(label, { pct: st.total > 0 ? (st.bytes / st.total) * 100 : 2, stats: xferStats(st), cancel });
+        } catch {}
+      }, 400);
+    }
+    function stopJobXfer() {
+      if (screenXferJobTimer) { clearInterval(screenXferJobTimer); screenXferJobTimer = null; }
+    }
+    const newXferJobId = () => Math.random().toString(16).slice(2) + Date.now().toString(16);
+
+    // Ctrl+V (or 📋 วาง) with files copied on this machine: send them over, then paste there.
+    let clipFilesBusy = false;
+    window.pasteLocalFilesToRemote = async () => {
+      if (lastMode !== 'peer' || !activeScreenTarget?.agentId) return false;
+      if (clipFilesBusy) { showToast('⏳ กำลังส่งไฟล์ชุดก่อนอยู่'); return false; }
+      clipFilesBusy = true;
+      const jobId = newXferJobId();
+      const label = '⬆ ส่งไฟล์จากคลิปบอร์ดไปวางที่เครื่องปลายทาง';
+      const timer = setTimeout(() => watchJobXfer(jobId, label), 400); // quick re-pastes show nothing
       try {
-        const bytes = await blobToPNGBytes(imgFile);
-        if (sendClipboardFrame(3, bytes)) {
-          showToast(`📋 วางรูป ${imgFile.name} ลงเครื่องปลายทางแล้ว!`);
+        const res = await api('/api/peer/clipboard/files/push', {
+          method: 'POST',
+          body: JSON.stringify({ peer_id: activeScreenTarget.agentId, job_id: jobId })
+        });
+        clearTimeout(timer);
+        stopJobXfer();
+        if (res.busy) {
+          showToast('⏳ กำลังส่งไฟล์ชุดนี้อยู่ — รอให้เสร็จก่อน');
+          return false;
+        }
+        hideScreenXfer();
+        showToast(res.pasted
+          ? `📋 วางไฟล์ ${res.count} รายการที่เครื่องปลายทางแล้ว`
+          : `✓ ส่งไฟล์ ${res.count} รายการไปแล้ว — คลิกที่ที่จะวาง แล้วกด Ctrl+V อีกครั้ง`);
+        activeRemoteCanvas().focus();
+        return true;
+      } catch (err) {
+        clearTimeout(timer);
+        stopJobXfer();
+        showScreenXfer('⚠ ส่งไฟล์ไม่สำเร็จ', { stats: err.message });
+        return false;
+      } finally {
+        clipFilesBusy = false;
+      }
+    };
+
+    // Files copied on the remote machine (its clipboard answered a file list): fetch them onto
+    // this machine's clipboard. Small copies come at once; larger ones wait for a click, since
+    // they may only be meant for pasting inside the remote machine.
+    const CLIP_FILES_AUTO_MAX = 50 * 1024 * 1024;
+    const CLIP_FILES_ASK_OVER = 1024 * 1024 * 1024;
+    let clipFilesOffered = '';
+    async function fetchRemoteClipFiles(cf, explicit) {
+      const items = cf.items || [];
+      if (!items.length || lastMode !== 'peer' || !activeScreenTarget?.agentId) return false;
+      const what = `${cf.files || items.length} ไฟล์ (${fmtBytes(cf.bytes)}${cf.partial ? ' ขึ้นไป' : ''})`;
+      const sig = items.map(i => i.path).join('\n') + '|' + cf.bytes;
+      if (!explicit && (cf.partial || cf.bytes > CLIP_FILES_AUTO_MAX)) {
+        if (clipFilesOffered === sig) return false;
+        clipFilesOffered = sig;
+        showScreenXfer(`📋 เครื่องปลายทางคัดลอก ${what}`, {
+          stats: 'จะวางในเครื่องปลายทางก็กด Ctrl+V ได้เลย ถ้าจะวางที่เครื่องนี้ให้ดึงมาก่อน',
+          action: { text: '⬇ ดึงมาเครื่องนี้', fn: () => fetchRemoteClipFiles(cf, true) }
+        });
+        return false;
+      }
+      if (explicit && (cf.partial || cf.bytes > CLIP_FILES_ASK_OVER)) {
+        const ok = await apnConfirm({ title: 'ดึงไฟล์จากเครื่องปลายทาง?', message: `${what} จะถูกดึงมาไว้ในคลิปบอร์ดเครื่องนี้ แล้วกด Ctrl+V เพื่อวาง`, okText: 'ดึงไฟล์' });
+        if (!ok) return false;
+      }
+      if (clipFilesBusy) return false;
+      clipFilesBusy = true;
+      const jobId = newXferJobId();
+      watchJobXfer(jobId, `⬇ ดึงไฟล์ที่คัดลอกจากเครื่องปลายทาง`);
+      try {
+        const res = await api('/api/peer/clipboard/files/pull', {
+          method: 'POST',
+          body: JSON.stringify({ peer_id: activeScreenTarget.agentId, job_id: jobId, items, bytes: cf.bytes || 0 })
+        });
+        stopJobXfer();
+        if (res.busy) { hideScreenXfer(); return false; }
+        clipFilesOffered = sig;
+        showScreenXfer(`📋 ไฟล์ ${res.count} รายการอยู่ในคลิปบอร์ดเครื่องนี้แล้ว`, { stats: 'กด Ctrl+V ในโฟลเดอร์หรือโปรแกรมบนเครื่องนี้เพื่อวาง' });
+        setTimeout(() => {
+          if (document.getElementById('screenXferLabel')?.textContent.startsWith('📋 ไฟล์')) hideScreenXfer();
+        }, 6000);
+        return true;
+      } catch (err) {
+        stopJobXfer();
+        showScreenXfer('⚠ ดึงไฟล์ไม่สำเร็จ', { stats: err.message });
+        return false;
+      } finally {
+        clipFilesBusy = false;
+      }
+    }
+
+    // Drag and drop: files or folders from this machine onto the remote screen land where they
+    // are dropped there (an Explorer window's folder, or the desktop); elsewhere they go to
+    // Downloads and onto the remote clipboard, ready for Ctrl+V in any app.
+    const screenStageEl = document.getElementById('screenStage');
+    const dropHint = document.getElementById('screenDropHint');
+    const isFileDrag = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+    let dropHintTimer = null;
+    screenStageEl.addEventListener('dragover', (e) => {
+      if (!document.getElementById('screenModal').classList.contains('open') || !isFileDrag(e)) return;
+      e.preventDefault();
+      try { e.dataTransfer.dropEffect = 'copy'; } catch {}
+      dropHint.classList.add('show');
+      if (dropHintTimer) clearTimeout(dropHintTimer);
+      dropHintTimer = setTimeout(() => dropHint.classList.remove('show'), 300); // dragover repeats while inside
+    });
+    screenStageEl.addEventListener('dragleave', () => dropHint.classList.remove('show'));
+    screenStageEl.addEventListener('drop', (e) => {
+      dropHint.classList.remove('show');
+      if (!document.getElementById('screenModal').classList.contains('open') || !isFileDrag(e)) return;
+      e.preventDefault();
+      if (lastMode !== 'peer' || !activeScreenTarget?.agentId) {
+        showToast('การลากไฟล์ลงหน้าจอใช้ได้กับเครื่องที่เชื่อมต่อแบบ P2P');
+        return;
+      }
+      // The entries must be taken now: the drop data is emptied when this handler returns.
+      const entries = Array.from(e.dataTransfer.items || [])
+        .filter(i => i.kind === 'file')
+        .map(i => (i.webkitGetAsEntry ? i.webkitGetAsEntry() : null))
+        .filter(Boolean);
+      const plain = entries.length ? [] : Array.from(e.dataTransfer.files || []);
+      const rect = activeRemoteCanvas().getBoundingClientRect();
+      const pt = {
+        x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+        y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)))
+      };
+      sendDroppedFiles(entries, plain, pt);
+    });
+
+    // Lists the dropped files and folders: [{parts: [folder, sub, ...], file}] and the folders.
+    async function walkDropEntries(entries) {
+      const files = [], dirs = [];
+      const readAll = (dir) => new Promise((resolve) => {
+        const reader = dir.createReader();
+        const out = [];
+        const next = () => reader.readEntries((batch) => {
+          if (!batch.length) return resolve(out);
+          out.push(...batch);
+          next();
+        }, () => resolve(out));
+        next();
+      });
+      const walk = async (entry, parts) => {
+        if (entry.isFile) {
+          const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+          if (file) files.push({ parts, file });
+        } else if (entry.isDirectory) {
+          const here = [...parts, entry.name];
+          dirs.push(here);
+          for (const child of await readAll(entry)) await walk(child, here);
+        }
+      };
+      for (const entry of entries) await walk(entry, []);
+      return { files, dirs };
+    }
+
+    let dropBusy = false;
+    async function sendDroppedFiles(entries, plainFiles, pt) {
+      if (dropBusy) { showToast('⏳ กำลังส่งไฟล์ชุดก่อนอยู่'); return; }
+      dropBusy = true;
+      const peerId = activeScreenTarget.agentId;
+      let xhr = null, cancelled = false;
+      const cancel = () => { cancelled = true; try { xhr?.abort(); } catch {} };
+      try {
+        showScreenXfer('📂 กำลังหาโฟลเดอร์ตรงที่ปล่อย...', { pct: 2 });
+        const target = await api(`/api/peer/files/droptarget?peer_id=${encodeURIComponent(peerId)}&x=${pt.x}&y=${pt.y}`);
+        const { files, dirs } = entries.length ? await walkDropEntries(entries) : { files: plainFiles.map(file => ({ parts: [], file })), dirs: [] };
+        if (!files.length && !dirs.length) { hideScreenXfer(); return; }
+        if (target.old_host && dirs.length) {
+          showToast('เครื่องปลายทางต้องอัปเดต APN ก่อนจึงจะรับโฟลเดอร์ได้ — ส่งเฉพาะไฟล์');
+        }
+        const sep = target.os === 'windows' ? '\\' : '/';
+        const join = (base, ...parts) => [String(base || '').replace(/[\\/]+$/, ''), ...parts].join(sep);
+        const created = new Map(); // top folder name -> its path there (it may get "name (2)")
+        const top = [];
+        // Folders first: the top ones get a free name next to what is already there.
+        for (const d of dirs) {
+          if (cancelled) throw new Error('ยกเลิกแล้ว');
+          if (target.old_host) break;
+          if (d.length === 1) {
+            const res = await api('/api/peer/files/mkdir', { method: 'POST', body: JSON.stringify({ peer_id: peerId, path: target.path, name: d[0], unique: true }) });
+            created.set(d[0], res.path);
+            top.push(res.path);
+          } else {
+            await api('/api/peer/files/mkdir', { method: 'POST', body: JSON.stringify({ peer_id: peerId, path: join(created.get(d[0]), ...d.slice(1, -1)), name: d[d.length - 1] }) });
+          }
+        }
+        const total = files.reduce((n, f) => n + f.file.size, 0);
+        let sent = 0, count = 0;
+        const t0 = performance.now();
+        const where = target.target === 'folder' ? target.path
+          : target.target === 'desktop' ? 'Desktop'
+          : target.target === 'drop' ? 'เครื่องปลายทาง' : 'Downloads';
+        for (const f of files) {
+          if (cancelled) throw new Error('ยกเลิกแล้ว');
+          if (f.parts.length && target.old_host) continue;
+          const dir = f.parts.length ? join(created.get(f.parts[0]), ...f.parts.slice(1)) : (target.path || '');
+          const res = await new Promise((resolve, reject) => {
+            xhr = new XMLHttpRequest();
+            xhr.open('POST', `/api/peer/files/upload?peer_id=${encodeURIComponent(peerId)}&dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(f.file.name)}&unique=1`, true);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.upload.onprogress = (ev) => {
+              const now = sent + (ev.loaded || 0);
+              const sec = Math.max(0.05, (performance.now() - t0) / 1000);
+              showScreenXfer(`⬆ ส่งไฟล์ไปที่ ${where}`, {
+                pct: total > 0 ? (now / total) * 100 : 50,
+                stats: `${count + 1}/${files.length} · ${f.file.name} · ${fmtBytes(now)} / ${fmtBytes(total)} · ${fmtBytes(now / sec)}/s`,
+                cancel
+              });
+            };
+            xhr.onload = () => {
+              let body = {};
+              try { body = JSON.parse(xhr.responseText); } catch {}
+              if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+              else reject(new Error(body.error || `HTTP ${xhr.status}`));
+            };
+            xhr.onerror = () => reject(new Error('เครือข่ายขาดการเชื่อมต่อขณะส่งไฟล์'));
+            xhr.onabort = () => reject(new Error('ยกเลิกแล้ว'));
+            xhr.send(f.file);
+          });
+          sent += f.file.size;
+          count++;
+          if (!f.parts.length && res.path) top.push(res.path);
+        }
+        if (target.target === 'drop' && top.length) {
+          // Linux: the files wait in a stage there; the host drops them onto what is at the
+          // point (X11) or clicks there and pastes them (Wayland).
+          if (cancelled) throw new Error('ยกเลิกแล้ว');
+          showScreenXfer('📂 กำลังวางไฟล์ตรงที่ปล่อย...', { pct: 100 });
+          const r = await api('/api/peer/files/dropfiles', { method: 'POST', body: JSON.stringify({ peer_id: peerId, x: pt.x, y: pt.y, paths: top }) });
+          if (r.target === 'fallback') {
+            showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ Downloads ของเครื่องปลายทางแล้ว`, { stats: 'ตรงที่ปล่อยไม่รับไฟล์ ไฟล์อยู่ในคลิปบอร์ดเครื่องนั้นด้วย: คลิกในโปรแกรมหรือโฟลเดอร์ที่ต้องการ แล้วกด Ctrl+V' });
+          } else {
+            showScreenXfer(`✓ วาง ${count} ไฟล์ตรงที่ปล่อยแล้ว`, {});
+            setTimeout(() => {
+              if (document.getElementById('screenXferLabel')?.textContent.startsWith('✓ วาง')) hideScreenXfer();
+            }, 4000);
+          }
+        } else if (target.target === 'fallback' && top.length && !target.old_host) {
+          // Nothing under the pointer takes files: they wait in Downloads and on the clipboard.
+          try {
+            await api('/api/peer/clipboard/setfiles', { method: 'POST', body: JSON.stringify({ peer_id: peerId, paths: top, paste: false }) });
+            showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ Downloads ของเครื่องปลายทางแล้ว`, { stats: 'ไฟล์อยู่ในคลิปบอร์ดเครื่องนั้นด้วย: คลิกในโปรแกรมหรือโฟลเดอร์ที่ต้องการ แล้วกด Ctrl+V' });
+          } catch {
+            showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ Downloads ของเครื่องปลายทางแล้ว`, {});
+          }
+        } else {
+          showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ ${where} แล้ว`, {});
+          setTimeout(() => {
+            if (document.getElementById('screenXferLabel')?.textContent.startsWith('✓ ส่ง')) hideScreenXfer();
+          }, 4000);
         }
       } catch (err) {
-        showToast('⚠ วางรูปไม่สำเร็จ: ' + err.message);
+        showScreenXfer(cancelled ? 'ยกเลิกการส่งไฟล์แล้ว' : '⚠ ส่งไฟล์ไม่สำเร็จ', { stats: cancelled ? '' : err.message });
+      } finally {
+        dropBusy = false;
+        activeRemoteCanvas().focus();
       }
-    });
+    }
 
     window.sendQuickText = () => {
       const el = document.getElementById('txtSendText');
@@ -7095,7 +7483,12 @@
                 heldCodes.delete(mod);
               }
             }
-            syncLocalClipboardToRemote(true).finally(() => {
+            syncLocalClipboardToRemote(true).then((res) => {
+              // Files newly copied here: sent over first, then pasted there by the host.
+              if (res && res.files > 0) return pasteLocalFilesToRemote().then(() => false);
+              return true;
+            }).catch(() => true).then((sendKeys) => {
+              if (!sendKeys) return;
               sendInput({ type: 'key_down', key: 'Control', code: 'ControlLeft', ctrl: true });
               if (withShift) sendInput({ type: 'key_down', key: 'Shift', code: 'ShiftLeft', ctrl: true, shift: true });
               sendInput({ type: 'key_down', key: withShift ? 'V' : 'v', code: 'KeyV', ctrl: true, shift: withShift });
@@ -7306,7 +7699,7 @@
 
     window.openRemoteFiles = (peerId, name, supported = true) => {
       if (supported === false) {
-        showToast('⚠ เครื่องปลายทางยังเป็นเวอร์ชันเก่ากว่า v1.2.7 — กรุณาอัปเดตเครื่องปลายทางเพื่อใช้โอนไฟล์');
+        showToast('⚠ เครื่องปลายทางปิดการโอนไฟล์ไว้ (หรือเปิดให้ดูหน้าจออย่างเดียว)');
         return;
       }
       // In full screen only the remote screen is drawn: the file window would open unseen behind
@@ -7472,6 +7865,12 @@
         const sar = document.getElementById('chkSelectAllRemote'); if (sar) sar.checked = false;
         document.getElementById('filesPathInput').value = filesCurrentPath;
         document.getElementById('filesCountInfo').textContent = `${remoteEntriesCache.length} รายการ`;
+        const asEl = document.getElementById('remoteRightsInfo');
+        if (asEl) {
+          asEl.textContent = res.as ? `👤 สิทธิ์ผู้ใช้ ${res.as}` : '';
+          asEl.title = res.as ? `คนที่ลงชื่อเข้าใช้หน้าจอเครื่องปลายทาง (${res.as}) ไม่ใช่ผู้ดูแลระบบ จึงเปิด สร้าง และลบได้เฉพาะไฟล์ที่ผู้ใช้คนนั้นมีสิทธิ์` : '';
+          asEl.style.display = res.as ? '' : 'none';
+        }
         document.getElementById('filesShortcuts').innerHTML = (res.shortcuts || []).map(s =>
           `<button type="button" onclick="loadRemoteDir(${jsArg(s.path)})">${esc(s.label)}</button>`
         ).join('');
@@ -7833,6 +8232,18 @@
     window.peerToggleApprovalMode = async (req) => {
       await api('/api/peer/approval-mode', { method: 'POST', body: JSON.stringify({ require_approval: req }) });
       showToast(req ? 'เปิดโหมดขออนุมัติก่อนเชื่อมต่อแล้ว' : 'ปิดโหมดขออนุมัติแล้ว');
+      poll();
+    };
+    window.peerSetPermission = async (key, on) => {
+      if (!lastPeerData?.permissions) { showToast('⚠ ยังโหลดสถานะเครื่องไม่เสร็จ ลองใหม่อีกครั้ง'); poll(); return; }
+      const cur = { ...lastPeerData.permissions };
+      cur[key] = on;
+      if (key === 'allow_shell' && on && !confirm('เปิด Terminal ให้เครื่องอื่น?\n\nคนที่ใส่รหัสผ่านถูกจะสั่งงานเครื่องนี้ได้ทุกอย่างด้วยสิทธิ์สูงสุด (SYSTEM / root) เมื่อผู้ดูแลระบบลงชื่อเข้าใช้หน้าจออยู่ (ถ้าเป็นผู้ใช้ทั่วไปจะได้แค่สิทธิ์ของผู้ใช้คนนั้น) แนะนำให้เปิดเฉพาะตอนต้องใช้')) { poll(); return; }
+      try {
+        await api('/api/peer/permissions', { method: 'POST', body: JSON.stringify(cur) });
+        const names = { allow_screen: 'ดูหน้าจอ', allow_input: 'ควบคุมเมาส์และคีย์บอร์ด', allow_files: 'โอนไฟล์', allow_shell: 'Terminal' };
+        showToast((on ? '✅ เปิด' : '⛔ ปิด') + names[key] + 'แล้ว' + (on ? '' : ' (การเชื่อมต่อที่ใช้อยู่ถูกตัด)'));
+      } catch (err) { showToast('⚠ ' + err.message); }
       poll();
     };
     window.peerToggleUnlockOnConnect = async (unlock) => {
@@ -8765,7 +9176,8 @@
       if (a.id !== aprShownID) {
         aprShownID = a.id;
         aprBusy = false;
-        const saved = (lastPeerData?.saved_peers || []).find(p => p.device_id && p.device_id === a.device_id);
+        // "Saved" only when the host confirmed the same certificate: an ID alone can be claimed.
+        const saved = a.known ? (lastPeerData?.saved_peers || []).find(p => p.device_id && p.device_id === a.device_id) : null;
         const name = (saved && saved.name) || a.name || a.peer_id || 'อุปกรณ์ไม่ทราบชื่อ';
         document.getElementById('aprName').textContent = name;
         document.getElementById('aprID').textContent = fmtDevID(a.device_id);
@@ -8782,6 +9194,7 @@
         addChip(aprOSIcon(a.os) + ' ' + aprOSName(a.os));
         addChip('🌐 ' + aprHost(a.remote_addr));
         if (saved) addChip('✓ เคยเชื่อมต่อแล้ว', 'known');
+        if (a.claims_saved) addChip('⚠ ใช้รหัสเครื่องที่บันทึกไว้ แต่ใบรับรองไม่ตรง — อาจมีคนปลอมตัว');
         if (saved && a.name && saved.name !== a.name) addChip('ชื่อในเครื่องนั้น: ' + a.name);
         document.getElementById('aprWarn').style.display = saved ? 'none' : 'block';
         document.getElementById('aprAccept').disabled = false;

@@ -14,6 +14,15 @@ import (
 
 var waylandToolsMu sync.Mutex
 var waylandToolsTried time.Time
+var waylandToolsBusy bool
+
+// WaylandCaptureToolsInstalling reports that the background install of the Wayland capture
+// tools is running.
+func WaylandCaptureToolsInstalling() bool {
+	waylandToolsMu.Lock()
+	defer waylandToolsMu.Unlock()
+	return waylandToolsBusy
+}
 
 var waylandToolPackages = []string{"gstreamer1.0-pipewire", "gstreamer1.0-tools", "gstreamer1.0-plugins-base"}
 
@@ -42,7 +51,15 @@ func EnsureWaylandCaptureTools(ctx context.Context, logger *slog.Logger) {
 	if err != nil {
 		return
 	}
+	waylandToolsMu.Lock()
+	waylandToolsBusy = true
+	waylandToolsMu.Unlock()
 	go func() {
+		defer func() {
+			waylandToolsMu.Lock()
+			waylandToolsBusy = false
+			waylandToolsMu.Unlock()
+		}()
 		ictx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 		defer cancel()
 		env := append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")

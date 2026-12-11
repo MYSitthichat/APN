@@ -447,7 +447,7 @@ func Start(ctx context.Context, opts Options) error {
 		}))
 
 		mux.HandleFunc("POST /api/peer/pin/rotate", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
-			pin, err := opts.Peer.RotateTempPIN()
+			pin, err := opts.Peer.RenewTempPIN()
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -479,6 +479,16 @@ func Start(ctx context.Context, opts Options) error {
 				return
 			}
 			opts.Peer.SetRequireApproval(body.RequireApproval)
+			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
+		}))
+
+		mux.HandleFunc("POST /api/peer/permissions", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			var body p2p.HostPermissions
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			opts.Peer.SetPermissions(body)
 			writeJSON(w, http.StatusOK, opts.Peer.Snapshot())
 		}))
 
@@ -536,6 +546,17 @@ func Start(ctx context.Context, opts Options) error {
 		mux.HandleFunc("GET /api/peer/security-events", func(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"events": opts.Peer.SecurityEvents(0)})
 		})
+		mux.HandleFunc("POST /api/peer/activity-log", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				On bool `json:"on"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			opts.Peer.SetActivityLog(body.On)
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}))
 		mux.HandleFunc("POST /api/peer/security-events/clear", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
 			opts.Peer.ClearSecurityEvents()
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -790,6 +811,7 @@ func Start(ctx context.Context, opts Options) error {
 		})
 
 		// ---- Bidirectional Native OS Clipboard Sync (Screenshots + Text, Zero Browser Permissions!) ----
+		registerClipFileRoutes(mux, opts.Peer)
 		mux.HandleFunc("POST /api/peer/clipboard/push", requireSameOrigin(func(w http.ResponseWriter, r *http.Request) {
 			var body struct {
 				PeerID    string `json:"peer_id"`
@@ -797,6 +819,11 @@ func Start(ctx context.Context, opts Options) error {
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+				return
+			}
+			if paths, _ := remote.ReadClipboardFiles(); len(paths) > 0 {
+				// Files go through /api/peer/clipboard/files/push (they are copied over first).
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "files": len(paths)})
 				return
 			}
 			kind, data, err := remote.ReadClipboard()
@@ -829,6 +856,18 @@ func Start(ctx context.Context, opts Options) error {
 			seq := remote.ClipboardSeq()
 			if clipSync.unchangedSeq(peerID, seq) {
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false})
+				return
+			}
+			// Files copied here since the last sync are not sent on focus (they may be large):
+			// the answer says they are there, and the viewer's Ctrl+V sends them. Files already
+			// sent, or fetched from this peer, are not new: the peer pastes its own clipboard.
+			if paths, _ := remote.ReadClipboardFiles(); len(paths) > 0 {
+				if clipFilesKnown(r.Context(), peerID, paths) {
+					clipSync.rememberSeq(peerID, seq)
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pushed": false, "files": len(paths)})
 				return
 			}
 			kind, data, err := remote.ReadClipboard()
@@ -865,7 +904,7 @@ func Start(ctx context.Context, opts Options) error {
 				return
 			}
 			defer st.Close()
-			if err := protocol.WriteMessage(st, remote.ClipboardRequest{Action: "get"}); err != nil {
+			if err := protocol.WriteMessage(st, remote.ClipboardRequest{Action: "get", Files: true}); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return
 			}
@@ -878,6 +917,10 @@ func Start(ctx context.Context, opts Options) error {
 				writeJSON(w, http.StatusBadRequest, hdr)
 				return
 			}
+			if hdr.Size < 0 || hdr.Size > 32<<20 {
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "ข้อมูลคลิปบอร์ดจากเครื่องปลายทางใหญ่เกินไป"})
+				return
+			}
 			data := make([]byte, hdr.Size)
 			if hdr.Size > 0 {
 				if _, err := io.ReadFull(st, data); err != nil {
@@ -886,6 +929,24 @@ func Start(ctx context.Context, opts Options) error {
 				}
 			}
 			peerID := strings.TrimSpace(body.PeerID)
+			if hdr.Kind == remote.ClipKindFiles {
+				// Files copied there: the viewer decides whether to fetch them (files/pull).
+				var cf remote.ClipFiles
+				if err := json.Unmarshal(data, &cf); err != nil || len(cf.Items) == 0 {
+					writeJSON(w, http.StatusBadGateway, map[string]string{"error": "รายการไฟล์จากเครื่องปลายทางไม่ถูกต้อง"})
+					return
+				}
+				paths := make([]string, 0, len(cf.Items))
+				for _, it := range cf.Items {
+					paths = append(paths, it.Path)
+				}
+				if sentToPeer(peerID, paths) {
+					writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": hdr.Kind, "unchanged": true})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": hdr.Kind, "files": cf})
+				return
+			}
 			if clipSync.same(peerID, hdr.Kind, data) && remote.ClipboardSeq() != 0 && clipSync.unchangedSeq(peerID, remote.ClipboardSeq()) {
 				// Already on this machine's clipboard (e.g. the echo of our own push).
 				writeJSON(w, http.StatusOK, map[string]any{"ok": true, "kind": hdr.Kind, "bytes": len(data), "unchanged": true})
@@ -903,7 +964,7 @@ func Start(ctx context.Context, opts Options) error {
 
 		// ---- Local File Browser & Direct P2P Dual-Pane Transfer (TeamViewer-Style) ----
 		mux.HandleFunc("GET /api/local/files/list", func(w http.ResponseWriter, r *http.Request) {
-			resp := remote.ListLocalFiles(r.URL.Query().Get("path"))
+			resp := remote.ListLocalFilesAs(r.URL.Query().Get("path"), limitedUser(r.Context()).Do)
 			if !resp.OK {
 				writeJSON(w, http.StatusBadRequest, resp)
 				return
@@ -920,7 +981,8 @@ func Start(ctx context.Context, opts Options) error {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 				return
 			}
-			p, err := remote.MkdirLocal(body.Path, body.Name)
+			var p string
+			err := asCaller(r.Context(), func() (err error) { p, err = remote.MkdirLocal(body.Path, body.Name); return err })
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -936,7 +998,7 @@ func Start(ctx context.Context, opts Options) error {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 				return
 			}
-			if err := remote.DeleteLocal(body.Path); err != nil {
+			if err := asCaller(r.Context(), func() error { return remote.DeleteLocal(body.Path) }); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
@@ -971,11 +1033,7 @@ func Start(ctx context.Context, opts Options) error {
 				return
 			}
 			if body.Direction == "pull" && (dest == "" || dest == "__roots__") {
-				if home, err := os.UserHomeDir(); err == nil && home != "" {
-					dest = filepath.Join(home, "Downloads")
-				} else {
-					dest = os.TempDir()
-				}
+				dest = downloadsDir(r.Context())
 			}
 			open := func(ctx context.Context) (io.ReadWriteCloser, error) {
 				st, _, err := opts.Peer.OpenPeerStream(ctx, peerID, protocol.StreamOpenRequest{Mode: protocol.ModeFiles})
@@ -985,7 +1043,7 @@ func Start(ctx context.Context, opts Options) error {
 				return st, nil
 			}
 			// The job outlives a closed browser tab only until it is cancelled from another view.
-			ctx, cancel := context.WithCancel(context.Background())
+			ctx, cancel := context.WithCancel(withLimitedUser(context.Background(), limitedUser(r.Context())))
 			defer cancel()
 			job := registerFileJob(strings.TrimSpace(body.JobID), body.Direction, cancel)
 			err := runFileJob(ctx, job, open, body.Items, dest)
@@ -1027,7 +1085,7 @@ func Start(ctx context.Context, opts Options) error {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 				return
 			}
-			src, err := os.Open(filepath.Clean(body.LocalPath))
+			src, err := openAs(r.Context(), filepath.Clean(body.LocalPath))
 			if err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -1097,13 +1155,9 @@ func Start(ctx context.Context, opts Options) error {
 			}
 			localDir := strings.TrimSpace(body.LocalDir)
 			if localDir == "" || localDir == "__roots__" {
-				if home, err := os.UserHomeDir(); err == nil && home != "" {
-					localDir = filepath.Join(home, "Downloads")
-				} else {
-					localDir = os.TempDir()
-				}
+				localDir = downloadsDir(r.Context())
 			}
-			if err := os.MkdirAll(localDir, 0o755); err != nil {
+			if err := mkdirAllAs(r.Context(), localDir); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
@@ -1129,9 +1183,14 @@ func Start(ctx context.Context, opts Options) error {
 				return
 			}
 
-			finalPath := filepath.Join(localDir, filepath.Base(hdr.Name))
-			tmpPath := finalPath + ".apnpart"
-			out, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+			name := filepath.Base(hdr.Name)
+			if !safeName(name) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "ชื่อไฟล์ไม่ถูกต้อง"})
+				return
+			}
+			finalPath := filepath.Join(localDir, name)
+			tmpPath := finalPath + "." + newFileJobID()[:6] + ".apnpart"
+			out, err := createNewAs(r.Context(), tmpPath)
 			if err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
@@ -1144,7 +1203,7 @@ func Start(ctx context.Context, opts Options) error {
 			written, copyErr := copyWithProgress(out, io.LimitReader(stream, hdr.Size), buf)
 			closeErr := out.Close()
 			if copyErr != nil || closeErr != nil || written != hdr.Size {
-				_ = os.Remove(tmpPath)
+				removeAs(r.Context(), tmpPath)
 				if copyErr == nil && closeErr != nil {
 					copyErr = closeErr
 				}
@@ -1154,8 +1213,8 @@ func Start(ctx context.Context, opts Options) error {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": copyErr.Error()})
 				return
 			}
-			if err := os.Rename(tmpPath, finalPath); err != nil {
-				_ = os.Remove(tmpPath)
+			if err := renameAs(r.Context(), tmpPath, finalPath); err != nil {
+				removeAs(r.Context(), tmpPath)
 				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 				return
 			}
@@ -1248,6 +1307,7 @@ func Start(ctx context.Context, opts Options) error {
 				Path:   dirPath,
 				Name:   fileName,
 				Size:   size,
+				Unique: r.URL.Query().Get("unique") == "1",
 			}); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return
@@ -1289,6 +1349,7 @@ func Start(ctx context.Context, opts Options) error {
 				PeerID string `json:"peer_id"`
 				Path   string `json:"path"`
 				Name   string `json:"name"`
+				Unique bool   `json:"unique"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
@@ -1300,7 +1361,7 @@ func Start(ctx context.Context, opts Options) error {
 				return
 			}
 			defer st.Close()
-			if err := protocol.WriteMessage(st, remote.FileRequest{Action: "mkdir", Path: body.Path, Name: body.Name}); err != nil {
+			if err := protocol.WriteMessage(st, remote.FileRequest{Action: "mkdir", Path: body.Path, Name: body.Name, Unique: body.Unique}); err != nil {
 				writeJSON(w, http.StatusBadGateway, map[string]string{"error": err.Error()})
 				return
 			}

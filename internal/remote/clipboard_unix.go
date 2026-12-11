@@ -5,6 +5,7 @@ package remote
 import (
 	"bytes"
 	"errors"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -83,23 +84,130 @@ func ApplyClipboardPayload(kind byte, data []byte) error {
 		return nil
 	}
 	isImage := kind == 1 || kind == 3
+	var err error
 	clipApplyMu.Lock()
-	err := setUnixClipboard(isImage, data)
+	switch kind {
+	case ClipKindFiles, ClipKindFilesPaste:
+		var paths []string
+		if paths, err = decodeClipFiles(data); err == nil {
+			err = setUnixClipboardFiles(paths)
+		}
+	case 0, 1, 2, 3:
+		err = setUnixClipboard(isImage, data)
+	}
 	clipApplyMu.Unlock()
 	if err != nil {
 		return err
 	}
-	if kind == 2 || kind == 3 {
-		time.Sleep(55 * time.Millisecond)
-		_ = ApplyInputEvent(InputEvent{Type: "key_down", Code: "ControlLeft", Key: "Control", Ctrl: true})
-		time.Sleep(12 * time.Millisecond)
-		_ = ApplyInputEvent(InputEvent{Type: "key_down", Code: "KeyV", Key: "v", Ctrl: true})
-		time.Sleep(25 * time.Millisecond)
-		_ = ApplyInputEvent(InputEvent{Type: "key_up", Code: "KeyV", Key: "v", Ctrl: true})
-		time.Sleep(12 * time.Millisecond)
-		_ = ApplyInputEvent(InputEvent{Type: "key_up", Code: "ControlLeft", Key: "Control"})
+	if kind == 2 || kind == 3 || kind == ClipKindFilesPaste {
+		pasteKeys()
 	}
 	return nil
+}
+
+// pasteKeys presses Ctrl+V for the focused window, after a moment to see the new clipboard.
+func pasteKeys() {
+	time.Sleep(55 * time.Millisecond)
+	_ = ApplyInputEvent(InputEvent{Type: "key_down", Code: "ControlLeft", Key: "Control", Ctrl: true})
+	time.Sleep(12 * time.Millisecond)
+	_ = ApplyInputEvent(InputEvent{Type: "key_down", Code: "KeyV", Key: "v", Ctrl: true})
+	time.Sleep(25 * time.Millisecond)
+	_ = ApplyInputEvent(InputEvent{Type: "key_up", Code: "KeyV", Key: "v", Ctrl: true})
+	time.Sleep(12 * time.Millisecond)
+	_ = ApplyInputEvent(InputEvent{Type: "key_up", Code: "ControlLeft", Key: "Control"})
+}
+
+// ReadClipboardFiles returns the files copied in a Linux file manager (text/uri-list or
+// x-special/gnome-copied-files); nil when the clipboard holds no file list.
+func ReadClipboardFiles() ([]string, error) {
+	if runtime.GOOS != "linux" {
+		return nil, nil
+	}
+	if isLinuxWayland() && hasCmd("wl-paste") {
+		typesCmd := exec.Command("wl-paste", "--list-types")
+		typesCmd.Env = linuxCmdEnv()
+		applyLinuxUserCred(typesCmd)
+		if out, err := typesCmd.Output(); err == nil {
+			for _, typ := range []string{"x-special/gnome-copied-files", "text/uri-list"} {
+				if !strings.Contains(string(out), typ) {
+					continue
+				}
+				cmd := exec.Command("wl-paste", "--no-newline", "--type", typ)
+				cmd.Env = linuxCmdEnv()
+				applyLinuxUserCred(cmd)
+				if data, err := cmd.Output(); err == nil {
+					if paths := parseURIList(string(data)); len(paths) > 0 {
+						return paths, nil
+					}
+				}
+			}
+			return nil, nil
+		}
+	}
+	if paths, ok := x11ReadClipboardFiles(); ok {
+		return paths, nil
+	}
+	if hasCmd("xclip") {
+		tCmd := exec.Command("xclip", "-selection", "clipboard", "-t", "TARGETS", "-o")
+		tCmd.Env = linuxCmdEnv()
+		if out, err := tCmd.Output(); err == nil && strings.Contains(string(out), "text/uri-list") {
+			cmd := exec.Command("xclip", "-selection", "clipboard", "-t", "text/uri-list", "-o")
+			cmd.Env = linuxCmdEnv()
+			if data, err := cmd.Output(); err == nil {
+				return parseURIList(string(data)), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// setUnixClipboardFiles puts a file list on the Linux clipboard as a file manager's Copy does.
+func setUnixClipboardFiles(paths []string) error {
+	if runtime.GOOS != "linux" {
+		return errors.New("การคัดลอกไฟล์ผ่านคลิปบอร์ดยังไม่รองรับบนระบบนี้")
+	}
+	uris := strings.Join(fileURIs(paths), "\r\n") + "\r\n"
+	if isLinuxWayland() && hasCmd("wl-copy") {
+		// wl-copy offers one type. GNOME Files and the GNOME desktop icons paste
+		// x-special/gnome-copied-files ("copy", then one URI per line, no empty line at the
+		// end); KDE's Dolphin takes text/uri-list.
+		typ, data := "x-special/gnome-copied-files", "copy\n"+strings.Join(fileURIs(paths), "\n")
+		if kdeDesktopRunning() {
+			typ, data = "text/uri-list", uris
+		}
+		cmd := exec.Command("wl-copy", "--type", typ)
+		cmd.Env = linuxCmdEnv()
+		applyLinuxUserCred(cmd)
+		cmd.Stdin = strings.NewReader(data)
+		return cmd.Start()
+	}
+	if err := x11WriteClipboardFiles(paths); err == nil {
+		return nil
+	}
+	if hasCmd("xclip") {
+		cmd := exec.Command("xclip", "-selection", "clipboard", "-t", "text/uri-list", "-i")
+		cmd.Env = linuxCmdEnv()
+		cmd.Stdin = strings.NewReader(uris)
+		return cmd.Run()
+	}
+	return errors.New("ไม่สามารถเขียนคลิปบอร์ดบน Linux ได้ (แนะนำติดตั้ง sudo apt install xclip)")
+}
+
+// kdeDesktopRunning reports a KDE Plasma desktop (plasmashell is running).
+func kdeDesktopRunning() bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if c := e.Name()[0]; c < '0' || c > '9' {
+			continue
+		}
+		if comm, err := os.ReadFile("/proc/" + e.Name() + "/comm"); err == nil && strings.TrimSpace(string(comm)) == "plasmashell" {
+			return true
+		}
+	}
+	return false
 }
 
 func setUnixClipboard(isImage bool, data []byte) error {

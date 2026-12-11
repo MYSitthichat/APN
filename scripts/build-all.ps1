@@ -17,6 +17,10 @@ if ($RendezvousURL -ne "") {
     $ldflags += " -X relayvpn/internal/config.DefaultRendezvousURL=$RendezvousURL"
     Write-Host "Embedding default Rendezvous URL: $RendezvousURL"
 }
+if ($RendezvousKey -eq "" -and $RendezvousURL -eq "https://rdv.psms-center.com") {
+    # The project's own server (same key as RDV_KEY in .github/workflows/release.yml).
+    $RendezvousKey = "FXgvDwhJexK5+htHEX/nwXt8ugon76cafy/rGUP3Kpc="
+}
 if ($RendezvousKey -ne "") {
     if ($RendezvousKey -notmatch '^[A-Za-z0-9+/]{43}=$') { throw "RendezvousKey must be a base64 Ed25519 public key (44 characters)" }
     $ldflags += " -X relayvpn/internal/config.DefaultRendezvousKey=$RendezvousKey"

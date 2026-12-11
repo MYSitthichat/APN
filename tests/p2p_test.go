@@ -459,6 +459,71 @@ func TestViewOnlyHostRefusesFiles(t *testing.T) {
 	}
 }
 
+// TestHostPermissionSwitches: switching files or Terminal off refuses new streams, closes the
+// ones open, and is reported to viewers in the capabilities.
+func TestHostPermissionSwitches(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	mk := func(id string) (*p2p.Node, *config.PeerConfig) {
+		dir := t.TempDir()
+		cfg := &config.PeerConfig{
+			PeerID: id, Name: id, PairSecret: "secret-" + id + "-1234567890",
+			QUICAddr: "127.0.0.1:0", WSAddr: "127.0.0.1:0",
+			CertFile: filepath.Join(dir, "peer.crt"), KeyFile: filepath.Join(dir, "peer.key"),
+			AllowScreen: true, AllowInput: true, AllowShell: true,
+		}
+		n, err := p2p.NewNode(cfg, logger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := n.StartAsync(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return n, cfg
+	}
+	viewer, _ := mk("viewer")
+	host, hostCfg := mk("permhost")
+	snap := host.Snapshot()
+	if _, err := viewer.ConnectDirect(ctx, snap.QUICListenAddr, hostCfg.PairSecret, snap.Fingerprint); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	if p := host.Snapshot().Permissions; !p.AllowFiles || !p.AllowShell {
+		t.Fatalf("permissions before: %+v", p)
+	}
+	files, _, err := viewer.OpenPeerStream(ctx, "permhost", protocol.StreamOpenRequest{Mode: protocol.ModeFiles})
+	if err != nil {
+		t.Fatalf("files before switching off: %v", err)
+	}
+	defer files.Close()
+
+	host.SetPermissions(p2p.HostPermissions{AllowScreen: true, AllowInput: true, AllowFiles: false, AllowShell: false})
+
+	// The open file stream is closed by the host.
+	done := make(chan error, 1)
+	go func() {
+		_, err := files.Read(make([]byte, 1))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("file stream still delivers data")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("open file stream was not closed")
+	}
+	if _, _, err := viewer.OpenPeerStream(ctx, "permhost", protocol.StreamOpenRequest{Mode: protocol.ModeFiles}); err == nil || !strings.Contains(err.Error(), "ปิดการโอนไฟล์") {
+		t.Fatalf("files after switching off: %v", err)
+	}
+	if _, _, err := viewer.OpenPeerStream(ctx, "permhost", protocol.StreamOpenRequest{Mode: protocol.ModeShell}); err == nil {
+		t.Fatal("Terminal opened after switching it off")
+	}
+	if c := host.Snapshot().Capabilities; c.AllowFiles || c.AllowShell || !c.AllowInput {
+		t.Fatalf("capabilities after: %+v", c)
+	}
+}
+
 // TestReverseAccessDeniedByDefault: a device you connect to must not get screen, shell, files,
 // clipboard or tunnels on YOUR machine (it never proved it knows your password).
 func TestReverseAccessDeniedByDefault(t *testing.T) {

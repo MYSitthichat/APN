@@ -140,6 +140,11 @@ func ApplyClipboardPayload(kind byte, data []byte) error {
 		err = setWinClipboardText(string(data))
 	case 1, 3: // image, image+paste
 		err = setWinClipboardImage(data)
+	case ClipKindFiles, ClipKindFilesPaste:
+		var paths []string
+		if paths, err = decodeClipFiles(data); err == nil {
+			err = setWinClipboardFiles(paths)
+		}
 	default:
 		clipApplyMu.Unlock()
 		return nil
@@ -151,7 +156,7 @@ func ApplyClipboardPayload(kind byte, data []byte) error {
 	if err != nil {
 		return err
 	}
-	if kind == 2 || kind == 3 {
+	if kind == 2 || kind == 3 || kind == ClipKindFilesPaste {
 		// Give the foreground app ~50ms to observe the clipboard update, then paste with Ctrl+V!
 		time.Sleep(50 * time.Millisecond)
 		sendHardwareKey(0xA2, 0x1D, false, false) // ControlLeft down
@@ -238,6 +243,105 @@ func setWinClipboardImage(encoded []byte) error {
 		if cfPNG := pngClipboardFormat(); cfPNG != 0 {
 			_ = putGlobalClipboardFormat(cfPNG, pngBuf.Bytes())
 		}
+	}
+	return nil
+}
+
+const cfHDrop = 15
+
+// ReadClipboardFiles returns the files copied in Explorer (CF_HDROP); nil when the clipboard
+// holds no file list.
+func ReadClipboardFiles() ([]string, error) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if avail, _, _ := procIsClipboardFormatAvailable.Call(cfHDrop); avail == 0 {
+		return nil, nil
+	}
+	if !openClipboardWithRetry() {
+		return nil, errors.New("เปิดคลิปบอร์ด Windows ไม่สำเร็จ")
+	}
+	defer procCloseClipboard.Call()
+	raw, ok := readClipboardGlobalBytes(cfHDrop)
+	if !ok {
+		return nil, nil
+	}
+	return parseDropFiles(raw), nil
+}
+
+// parseDropFiles reads a DROPFILES block: a 20-byte header (offset of the list, drop point,
+// fNC, fWide) and then NUL-terminated names ending with an empty one.
+func parseDropFiles(raw []byte) []string {
+	if len(raw) < 20 {
+		return nil
+	}
+	off := int(binary.LittleEndian.Uint32(raw[0:4]))
+	wide := binary.LittleEndian.Uint32(raw[16:20]) != 0
+	if off < 20 || off >= len(raw) {
+		return nil
+	}
+	var out []string
+	if wide {
+		var cur []uint16
+		for i := off; i+1 < len(raw) && len(out) < clipMaxPaths; i += 2 {
+			v := binary.LittleEndian.Uint16(raw[i : i+2])
+			if v != 0 {
+				cur = append(cur, v)
+				continue
+			}
+			if len(cur) == 0 {
+				break
+			}
+			out = append(out, string(utf16.Decode(cur)))
+			cur = cur[:0]
+		}
+		return out
+	}
+	start := off
+	for i := off; i < len(raw) && len(out) < clipMaxPaths; i++ {
+		if raw[i] != 0 {
+			continue
+		}
+		if i == start {
+			break
+		}
+		out = append(out, string(raw[start:i]))
+		start = i + 1
+	}
+	return out
+}
+
+// dropFilesBytes builds the DROPFILES block for paths (wide names).
+func dropFilesBytes(paths []string) []byte {
+	raw := make([]byte, 20)
+	binary.LittleEndian.PutUint32(raw[0:4], 20) // pFiles
+	binary.LittleEndian.PutUint32(raw[16:20], 1) // fWide
+	for _, p := range paths {
+		for _, v := range utf16.Encode([]rune(p)) {
+			raw = binary.LittleEndian.AppendUint16(raw, v)
+		}
+		raw = append(raw, 0, 0)
+	}
+	return append(raw, 0, 0)
+}
+
+// setWinClipboardFiles puts a file list on the clipboard as Explorer's Copy does. "Preferred
+// DropEffect" = copy, so pasting copies the files instead of moving them.
+func setWinClipboardFiles(paths []string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if !openClipboardWithRetry() {
+		return errors.New("OpenClipboard failed")
+	}
+	defer procCloseClipboard.Call()
+	_, _, _ = procEmptyClipboard.Call()
+	if err := putGlobalClipboardFormat(cfHDrop, dropFilesBytes(paths)); err != nil {
+		return err
+	}
+	name, _ := syscall.UTF16PtrFromString("Preferred DropEffect")
+	if cf, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(name))); cf != 0 {
+		effect := make([]byte, 4)
+		binary.LittleEndian.PutUint32(effect, 1) // DROPEFFECT_COPY
+		_ = putGlobalClipboardFormat(cf, effect)
 	}
 	return nil
 }

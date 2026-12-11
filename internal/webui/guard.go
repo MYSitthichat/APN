@@ -1,11 +1,14 @@
 package webui
 
 import (
+	"context"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"strings"
+
+	"relayvpn/internal/actas"
 )
 
 // localGuard protects the local control UI/API (it can open remote shells, read and write local
@@ -32,12 +35,16 @@ func localGuard(next http.Handler, logger *slog.Logger) http.Handler {
 			return
 		}
 		if os.Getenv("APN_UI_ALLOW_ANY_LOCAL_USER") != "1" {
-			if ok, why := callerAllowed(r); !ok {
+			ok, limited, why := callerAllowed(r)
+			if !ok {
 				if logger != nil {
 					logger.Warn("refused local UI request from another account", "remote", r.RemoteAddr, "path", r.URL.Path, "reason", why)
 				}
 				http.Error(w, "forbidden: this APN belongs to another user account", http.StatusForbidden)
 				return
+			}
+			if limited != nil {
+				r = r.WithContext(context.WithValue(r.Context(), limitedUserKey{}, limited))
 			}
 		}
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
@@ -51,6 +58,28 @@ func localGuard(next http.Handler, logger *slog.Logger) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type limitedUserKey struct{}
+
+// limitedUser is the signed-in standard user a request comes from while APN runs as SYSTEM or
+// root (nil: the caller has APN's own rights). Local files are opened as that user.
+func limitedUser(ctx context.Context) *actas.User {
+	u, _ := ctx.Value(limitedUserKey{}).(*actas.User)
+	return u
+}
+
+// withLimitedUser carries the request's limited user into a background job's context.
+func withLimitedUser(ctx context.Context, u *actas.User) context.Context {
+	if u == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, limitedUserKey{}, u)
+}
+
+// asCaller runs fn with the file rights of the request's caller.
+func asCaller(ctx context.Context, fn func() error) error {
+	return limitedUser(ctx).Do(fn)
 }
 
 // isTopLevelPageLoad lets a link from another site open the dashboard page itself (harmless; it

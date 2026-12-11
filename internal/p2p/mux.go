@@ -2,8 +2,10 @@ package p2p
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 
 	"github.com/hashicorp/yamux"
 	"github.com/quic-go/quic-go"
@@ -21,7 +23,26 @@ type MuxSession interface {
 	ReceiveDatagram(ctx context.Context) ([]byte, error)
 	RemoteAddr() string
 	TransportName() string
+	// PeerFingerprint is the fingerprint of the certificate the other side proved in the TLS
+	// handshake, "" where the session has no end-to-end TLS (legacy WebSocket paths).
+	PeerFingerprint() string
 	Close() error
+}
+
+// tlsPeerFingerprint is the fingerprint of the first certificate of a finished handshake.
+func tlsPeerFingerprint(st tls.ConnectionState) string {
+	if len(st.PeerCertificates) == 0 {
+		return ""
+	}
+	return CertFingerprint(st.PeerCertificates[0].Raw)
+}
+
+// connPeerFingerprint returns the peer fingerprint of a *tls.Conn, "" for other connections.
+func connPeerFingerprint(c net.Conn) string {
+	if tc, ok := c.(*tls.Conn); ok {
+		return tlsPeerFingerprint(tc.ConnectionState())
+	}
+	return ""
 }
 
 // ---- QUIC adapter ----
@@ -80,6 +101,10 @@ func (q *quicSession) RemoteAddr() string {
 	return q.conn.RemoteAddr().String()
 }
 
+func (q *quicSession) PeerFingerprint() string {
+	return tlsPeerFingerprint(q.conn.ConnectionState().TLS)
+}
+
 func (q *quicSession) TransportName() string {
 	return "QUIC/UDP (TLS 1.3)"
 }
@@ -94,10 +119,12 @@ type yamuxSession struct {
 	sess       *yamux.Session
 	remoteAddr string
 	transport  string
+	peerFP     string
 }
 
-// WrapYamux wraps a yamux.Session as a MuxSession.
-func WrapYamux(sess *yamux.Session, remoteAddr, transport string) MuxSession {
+// WrapYamux wraps a yamux.Session as a MuxSession. peerFP is the certificate fingerprint the
+// other side proved in an end-to-end TLS handshake under yamux ("" if there was none).
+func WrapYamux(sess *yamux.Session, remoteAddr, transport, peerFP string) MuxSession {
 	if transport == "" {
 		transport = "WSS/TCP (TLS 1.3)"
 	}
@@ -105,8 +132,11 @@ func WrapYamux(sess *yamux.Session, remoteAddr, transport string) MuxSession {
 		sess:       sess,
 		remoteAddr: remoteAddr,
 		transport:  transport,
+		peerFP:     peerFP,
 	}
 }
+
+func (y *yamuxSession) PeerFingerprint() string { return y.peerFP }
 
 func (y *yamuxSession) OpenStream(_ context.Context) (io.ReadWriteCloser, error) {
 	return y.sess.OpenStream()

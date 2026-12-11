@@ -6,20 +6,20 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"os/user"
 	"strconv"
 	"strings"
 
+	"relayvpn/internal/actas"
 	"relayvpn/internal/remote"
 )
 
 // callerAllowed identifies the account owning the client end of a loopback TCP connection from
 // /proc/net/tcp and allows this process's uid, root, and (when we run as root) the user logged in
 // on the screen.
-func callerAllowed(r *http.Request) (bool, string) {
+func callerAllowed(r *http.Request) (bool, *actas.User, string) {
 	ip, cport, sport, ok := localConnPorts(r)
 	if !ok {
-		return false, "not a loopback connection"
+		return false, nil, "not a loopback connection"
 	}
 	files := []string{"/proc/net/tcp"}
 	if ip.To4() == nil {
@@ -32,42 +32,28 @@ func callerAllowed(r *http.Request) (bool, string) {
 		}
 	}
 	if !found {
-		return false, "cannot identify the calling account"
+		return false, nil, "cannot identify the calling account"
 	}
 	self := os.Geteuid()
 	if uid == 0 || uid == self {
-		return true, ""
+		return true, nil, ""
 	}
 	if self == 0 {
-		if du, ok := remote.ActiveDesktopUID(); ok && uid == du {
-			return true, ""
-		}
 		// Administrators (sudo/wheel/admin) could become root anyway; allowing them keeps
 		// "ssh -L 18480:127.0.0.1:18480" access to a headless service working.
-		if isAdminUID(uid) {
-			return true, ""
+		if actas.IsAdminUID(uid) {
+			return true, nil, ""
+		}
+		// The user on the screen who is not an administrator: local files with their own rights.
+		if du, ok := remote.ActiveDesktopUID(); ok && uid == du {
+			u, err := actas.ByUID(uid)
+			if err != nil {
+				return false, nil, "cannot act as the desktop user: " + err.Error()
+			}
+			return true, u, ""
 		}
 	}
-	return false, fmt.Sprintf("uid %d is not allowed", uid)
-}
-
-var adminGroups = map[string]bool{"sudo": true, "wheel": true, "admin": true}
-
-func isAdminUID(uid int) bool {
-	u, err := user.LookupId(strconv.Itoa(uid))
-	if err != nil {
-		return false
-	}
-	gids, err := u.GroupIds()
-	if err != nil {
-		return false
-	}
-	for _, gid := range gids {
-		if g, err := user.LookupGroupId(gid); err == nil && adminGroups[g.Name] {
-			return true
-		}
-	}
-	return false
+	return false, nil, fmt.Sprintf("uid %d is not allowed", uid)
 }
 
 // tcpOwnerUID finds the socket whose local port is clientPort and remote port is serverPort

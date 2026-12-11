@@ -82,6 +82,14 @@ type connectedPeer struct {
 
 	tunMu     sync.Mutex
 	tunStream io.ReadWriteCloser
+
+	actMu sync.Mutex
+	spans map[string]*activitySpan // open screen / Terminal use, for the activity log
+
+	// fpVerified: fingerprint was proven by end-to-end TLS (not just claimed in the hello).
+	fpVerified bool
+	// authBy: how a device that connected here logged in (authByPIN, ...; "" when we dialed it).
+	authBy string
 }
 
 // PeerInfo summarizes an active P2P neighbor (who can both be controlled and control us).
@@ -114,6 +122,10 @@ type PendingApproval struct {
 	RemoteAddr  string    `json:"remote_addr"`
 	RequestedAt time.Time `json:"requested_at"`
 	ExpiresAt   time.Time `json:"expires_at"`
+	// Known: a saved device with the same certificate. ClaimsSaved: the ID of a saved device
+	// with another (or an unproven) certificate, i.e. possibly someone posing as it.
+	Known       bool `json:"known"`
+	ClaimsSaved bool `json:"claims_saved,omitempty"`
 }
 
 type approvalWaiter struct {
@@ -218,6 +230,8 @@ type NodeSnapshot struct {
 	RequireApproval      bool                       `json:"require_approval"`
 	HideFromLAN          bool                       `json:"hide_from_lan"`
 	KeepLockedOnConnect  bool                       `json:"keep_locked_on_connect"`
+	ActivityLog          bool                       `json:"activity_log"`
+	Permissions          HostPermissions            `json:"permissions"`
 	HideIP               bool                       `json:"hide_ip"`
 	VirtualDisplay       VirtualDisplayInfo         `json:"virtual_display"`
 	RelayReady           bool                       `json:"relay_ready"`
@@ -578,7 +592,7 @@ func (n *Node) StartAsync(ctx context.Context) error {
 		return fmt.Errorf("quic listen: %w", err)
 	}
 	n.quicListener = quicLn
-	n.logger.Info("p2p peer ready (AnyDesk/RustDesk mode)", "device_id", FormatDeviceID(n.cfg.DeviceID), "pin", n.tempPIN, "quic", n.quicAddrStr)
+	n.logger.Info("p2p peer ready (AnyDesk/RustDesk mode)", "device_id", FormatDeviceID(n.cfg.DeviceID), "quic", n.quicAddrStr)
 
 	if n.cfg.WSAddr != "" {
 		wsBind := wsListenAddr(n.cfg.WSAddr)
@@ -837,7 +851,18 @@ func (n *Node) RotateTempPIN() (string, error) {
 	return pin, nil
 }
 
-// SetPermanentPassword sets (or clears, if empty) the salted SHA-256 permanent password and persists peer.json.
+// RenewTempPIN is the owner asking for a new temporary PIN: devices connected here with the old
+// PIN are disconnected too. (RotateTempPIN alone, after repeated wrong guesses, leaves them.)
+func (n *Node) RenewTempPIN() (string, error) {
+	pin, err := n.RotateTempPIN()
+	if err == nil {
+		n.dropInboundAuthedBy(authByPIN)
+	}
+	return pin, err
+}
+
+// SetPermanentPassword sets (or clears, if empty) the permanent password (argon2id) and persists
+// peer.json. Devices connected here with the old password are disconnected.
 func (n *Node) SetPermanentPassword(raw string) error {
 	raw = strings.TrimSpace(raw)
 	var hashed string
@@ -855,6 +880,7 @@ func (n *Node) SetPermanentPassword(raw string) error {
 	n.cfg.PermanentPasswordHash = hashed
 	n.persistConfigLocked()
 	n.mu.Unlock()
+	n.dropInboundAuthedBy(authByPassword)
 	return nil
 }
 
@@ -864,6 +890,48 @@ func (n *Node) SetRequireApproval(req bool) {
 	n.cfg.RequireApproval = req
 	n.persistConfigLocked()
 	n.mu.Unlock()
+}
+
+// HostPermissions are what other devices may do on this machine once they are let in.
+type HostPermissions struct {
+	AllowScreen bool `json:"allow_screen"`
+	AllowInput  bool `json:"allow_input"`
+	AllowFiles  bool `json:"allow_files"`
+	AllowShell  bool `json:"allow_shell"`
+}
+
+func (n *Node) permissions() HostPermissions {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return HostPermissions{AllowScreen: n.cfg.AllowScreen, AllowInput: n.cfg.AllowInput, AllowFiles: !n.cfg.BlockFiles, AllowShell: n.cfg.AllowShell}
+}
+
+// SetPermissions changes what other devices may do here. Sessions that lose their permission
+// are closed at once (a screen session that loses control reconnects as view-only).
+func (n *Node) SetPermissions(p HostPermissions) {
+	n.mu.Lock()
+	old := HostPermissions{AllowScreen: n.cfg.AllowScreen, AllowInput: n.cfg.AllowInput, AllowFiles: !n.cfg.BlockFiles, AllowShell: n.cfg.AllowShell}
+	n.cfg.AllowScreen, n.cfg.AllowInput, n.cfg.BlockFiles, n.cfg.AllowShell = p.AllowScreen, p.AllowInput, !p.AllowFiles, p.AllowShell
+	n.persistConfigLocked()
+	var closers []func()
+	for _, ls := range n.sessions {
+		lost := false
+		switch ls.targetAddr {
+		case "screen://desktop":
+			lost = (old.AllowScreen && !p.AllowScreen) || (old.AllowInput && !p.AllowInput)
+		case "files://p2p":
+			lost = (old.AllowInput && !p.AllowInput) || (old.AllowFiles && !p.AllowFiles)
+		case "shell://terminal":
+			lost = old.AllowShell && !p.AllowShell
+		}
+		if lost && ls.closeFn != nil {
+			closers = append(closers, ls.closeFn)
+		}
+	}
+	n.mu.Unlock()
+	for _, c := range closers {
+		c()
+	}
 }
 
 // SetKeepLockedOnConnect stops (or allows) unlocking a locked GNOME Wayland screen for a viewer.
@@ -1264,9 +1332,12 @@ func (n *Node) ConnectSmartWithOptions(ctx context.Context, input, password stri
 	}
 
 	usedSaved := false
+	savedFP := ""
 	if password == "" && useSavedPassword && !strings.HasPrefix(input, ticketPrefix) {
-		if saved := n.savedPasswordFor(input); saved != "" {
-			password = saved
+		// A saved password goes only to the certificate it was saved for: an IP address can
+		// belong to another machine by now.
+		if saved, fp := n.savedPasswordFor(input); saved != "" && (fp != "" || !isDirectTarget(input)) {
+			password, savedFP = saved, fp
 			usedSaved = true
 		}
 	}
@@ -1279,7 +1350,7 @@ func (n *Node) ConnectSmartWithOptions(ctx context.Context, input, password stri
 	case strings.HasPrefix(input, ticketPrefix):
 		info, err = n.ConnectByTicket(ctx, input)
 	case isDirectTarget(input):
-		info, err = n.ConnectDirect(ctx, input, password, "")
+		info, err = n.ConnectDirect(ctx, input, password, savedFP)
 	default:
 		info, err = n.ConnectByID(ctx, input, password)
 	}
@@ -1296,13 +1367,15 @@ func (n *Node) ConnectSmartWithOptions(ctx context.Context, input, password stri
 			devID = NormalizeDeviceID(input)
 		}
 		if devID != "" {
-			n.savePeerPassword(devID, password)
+			n.savePeerPassword(devID, info.Fingerprint, password)
 		}
 	}
 	return info, nil
 }
 
-func (n *Node) savedPasswordFor(rawID string) string {
+// savedPasswordFor returns the saved password for a device ID or address and the certificate
+// fingerprint of the device it was saved for.
+func (n *Node) savedPasswordFor(rawID string) (password, fingerprint string) {
 	trimmed := strings.TrimSpace(rawID)
 	bareHost := strings.Trim(trimmed, "[]")
 	if h, _, err := net.SplitHostPort(trimmed); err == nil {
@@ -1314,18 +1387,18 @@ func (n *Node) savedPasswordFor(rawID string) string {
 	defer n.mu.RUnlock()
 	for _, kp := range n.cfg.KnownPeers {
 		if devID != "" && !isDirectTarget(trimmed) && NormalizeDeviceID(kp.DeviceID) == devID {
-			return kp.SavedPassword
+			return kp.SavedPassword, kp.Fingerprint
 		}
 		if bareHost != "" {
 			if strings.EqualFold(kp.VPNIP, bareHost) {
-				return kp.SavedPassword
+				return kp.SavedPassword, kp.Fingerprint
 			}
 			if h, _, err := net.SplitHostPort(kp.QUICAddr); err == nil && strings.EqualFold(strings.Trim(h, "[]"), bareHost) {
-				return kp.SavedPassword
+				return kp.SavedPassword, kp.Fingerprint
 			}
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // isDirectTarget reports whether input is a direct IP/host/URL (e.g. "192.168.1.50", "10.4.88.86:4433",
@@ -1369,11 +1442,16 @@ func normalizeDirectTarget(target string) (quicAddr, wsFallback string) {
 	return net.JoinHostPort(host, "4433"), "ws://" + net.JoinHostPort(host, "8444") + "/ws/peer"
 }
 
-func (n *Node) savePeerPassword(devID, password string) {
+// savePeerPassword saves the password on the saved device, only if the device just connected
+// with that device's certificate (a device claiming the ID must not replace it).
+func (n *Node) savePeerPassword(devID, fingerprint, password string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for i := range n.cfg.KnownPeers {
 		if NormalizeDeviceID(n.cfg.KnownPeers[i].DeviceID) == devID {
+			if fp := n.cfg.KnownPeers[i].Fingerprint; fp != "" && !strings.EqualFold(fp, fingerprint) {
+				return
+			}
 			n.cfg.KnownPeers[i].SavedPassword = password
 			n.persistConfigLocked()
 			return
@@ -2313,7 +2391,7 @@ func (n *Node) dialWSPeerMode(ctx context.Context, wsURL, pairSecret, expectedFP
 		_ = netConn.Close()
 		return PeerInfo{}, err
 	}
-	return n.completeOutboundHandshake(ctx, WrapYamux(ym, wsURL, transport), pairSecret, tryQUICUpgrade)
+	return n.completeOutboundHandshake(ctx, WrapYamux(ym, wsURL, transport, connPeerFingerprint(netConn)), pairSecret, tryQUICUpgrade)
 }
 
 func (n *Node) acceptQUICLoop(ctx context.Context) {
@@ -2384,7 +2462,7 @@ func (n *Node) serveIncomingWS(w http.ResponseWriter, r *http.Request, e2e bool)
 	if e2e {
 		transport = transportWSE2E
 	}
-	n.handleIncomingSession(WrapYamux(ym, remoteAddr, transport))
+	n.handleIncomingSession(WrapYamux(ym, remoteAddr, transport, connPeerFingerprint(netConn)))
 }
 
 func (n *Node) myHello(pairSecret string) peerHello {
@@ -2407,7 +2485,7 @@ func (n *Node) myHello(pairSecret string) peerHello {
 			AllowScreen: n.cfg.AllowScreen,
 			AllowInput:  n.cfg.AllowInput,
 			AllowShell:  n.cfg.AllowShell,
-			AllowFiles:  true,
+			AllowFiles:  n.cfg.AllowInput && !n.cfg.BlockFiles,
 			HasFFmpeg:   bootstrap.HasFFmpeg(),
 		},
 	}
@@ -2463,6 +2541,14 @@ func (n *Node) completeOutboundHandshake(ctx context.Context, sess MuxSession, p
 		_ = sess.Close()
 		return PeerInfo{}, &peerRejectedError{msg: resp.Error}
 	}
+	if _, err := bindHelloToTLS(sess, &resp.Peer); err != nil {
+		_ = sess.Close()
+		return PeerInfo{}, fmt.Errorf("peer identity: %w", err)
+	}
+	if err := n.identityConflict(resp.Peer); err != nil {
+		_ = sess.Close()
+		return PeerInfo{}, fmt.Errorf("peer identity: %w", err)
+	}
 
 	p := n.registerPeer(sess, resp.Peer, true)
 
@@ -2481,7 +2567,14 @@ func (n *Node) completeOutboundHandshake(ctx context.Context, sess MuxSession, p
 	return p.info(), nil
 }
 
-func (n *Node) verifyIncomingAuth(presented string) (passwordMatched bool, requireApproval bool) {
+// How an incoming device logged in; a changed PIN or password ends the sessions that used the old one.
+const (
+	authByPIN      = "pin"
+	authByPassword = "password" // the permanent password or the legacy pair secret
+	authByApproval = "approval" // the owner accepted it without a password
+)
+
+func (n *Node) verifyIncomingAuth(presented string) (matchedBy string, requireApproval bool) {
 	n.mu.RLock()
 	pin := n.tempPIN
 	permHash := n.cfg.PermanentPasswordHash
@@ -2489,15 +2582,60 @@ func (n *Node) verifyIncomingAuth(presented string) (passwordMatched bool, requi
 	reqApproval := n.cfg.RequireApproval
 	n.mu.RUnlock()
 
-	if security.VerifyToken(presented, pin) ||
-		(permHash != "" && security.VerifyToken(presented, permHash)) ||
-		security.VerifyToken(presented, legacySec) {
-		return true, reqApproval
+	if security.VerifyToken(presented, pin) {
+		return authByPIN, reqApproval
 	}
-	return false, reqApproval
+	if security.VerifyToken(presented, legacySec) {
+		return authByPassword, reqApproval
+	}
+	if permHash != "" && security.VerifyToken(presented, permHash) {
+		if security.NeedsRehash(permHash) {
+			go n.upgradePasswordHash(presented, permHash)
+		}
+		return authByPassword, reqApproval
+	}
+	return "", reqApproval
 }
 
-func (n *Node) requestOwnerApproval(hello peerHello, remoteAddr string) bool {
+// dropInboundAuthedBy disconnects the devices connected to this machine that logged in with
+// method (after the owner changed that PIN or password). It returns how many it dropped.
+func (n *Node) dropInboundAuthedBy(methods ...string) int {
+	n.mu.Lock()
+	var drop []*connectedPeer
+	for _, p := range n.peers {
+		if !p.outbound && slices.Contains(methods, p.authBy) {
+			drop = append(drop, p)
+		}
+	}
+	n.mu.Unlock()
+	for _, p := range drop {
+		p.cancel()
+		_ = p.session.Close()
+	}
+	if len(drop) > 0 {
+		n.logger.Info("disconnected devices that logged in with the old PIN or password", "count", len(drop))
+	}
+	return len(drop)
+}
+
+// upgradePasswordHash rewrites a permanent password stored by an older version (salted
+// SHA-256) as argon2id, now that a correct login presented it.
+func (n *Node) upgradePasswordHash(raw, old string) {
+	hashed, err := security.HashPassword(raw)
+	if err != nil || hashed == "" {
+		return
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cfg.PermanentPasswordHash != old { // changed meanwhile
+		return
+	}
+	n.cfg.PermanentPasswordHash = hashed
+	n.persistConfigLocked()
+	n.logger.Info("permanent password hash upgraded to argon2id")
+}
+
+func (n *Node) requestOwnerApproval(hello peerHello, remoteAddr string, certProven bool) bool {
 	reqID := fmt.Sprintf("apr-%d", n.appSeq.Add(1))
 	now := time.Now().UTC()
 	w := &approvalWaiter{
@@ -2515,8 +2653,27 @@ func (n *Node) requestOwnerApproval(hello peerHello, remoteAddr string) bool {
 	}
 
 	n.mu.Lock()
-	// Never stack up more than a few prompts: anyone can request approval with an empty password.
-	if len(n.approvals) >= maxPendingAsk {
+	fp := ""
+	if certProven {
+		fp = hello.Fingerprint
+	}
+	saved, same := n.knownDeviceLocked(hello.DeviceID, fp)
+	w.info.Known, w.info.ClaimsSaved = same, saved && !same
+	// Never stack up more than a few prompts: anyone can request approval with an empty
+	// password. One address gets one prompt at a time, and a device already known by its
+	// certificate still gets through when strangers fill the queue.
+	key := authKey(remoteAddr)
+	limit := maxPendingAsk
+	if same {
+		limit = 2 * maxPendingAsk
+	}
+	busy := len(n.approvals) >= limit
+	for _, other := range n.approvals {
+		if authKey(other.info.RemoteAddr) == key {
+			busy = true
+		}
+	}
+	if busy {
 		n.mu.Unlock()
 		return false
 	}
@@ -2553,30 +2710,68 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 		return
 	}
 
+	// A connection that opens a stream and then sends nothing must not hold it open forever.
+	dl, hasDeadline := stream.(interface{ SetReadDeadline(time.Time) error })
+	if hasDeadline {
+		_ = dl.SetReadDeadline(time.Now().Add(helloReadTimeout))
+	}
 	var hello peerHello
 	if err := protocol.ReadMessage(stream, &hello); err != nil {
 		_ = stream.Close()
 		_ = sess.Close()
 		return
 	}
+	if hasDeadline {
+		_ = dl.SetReadDeadline(time.Time{})
+	}
 
+	// The hello's device identity must match the certificate proven underneath (peeridentity.go).
+	certProven, idErr := bindHelloToTLS(sess, &hello)
+
+	// A device whose certificate is already known here is not held up by the lock that a
+	// flood of wrong passwords from elsewhere puts on everyone.
+	knownCert := false
+	if certProven && idErr == nil {
+		n.mu.RLock()
+		_, knownCert = n.knownDeviceLocked(hello.DeviceID, hello.Fingerprint)
+		n.mu.RUnlock()
+	}
 	key := authKey(sess.RemoteAddr())
-	if wait := n.authLimit.wait(key); wait > 0 {
+	wait, releaseAttempt := n.authLimit.begin(key, knownCert)
+	defer releaseAttempt()
+	if wait > 0 {
 		time.Sleep(authFailDelay)
+		msg := "ใส่รหัสผิดหลายครั้งเกินไป กรุณารอ " + waitText(wait) + " แล้วลองใหม่"
+		if wait == inflightBusyWait {
+			msg = "มีการเชื่อมต่อจากที่อยู่นี้กำลังตรวจรหัสอยู่ กรุณาลองใหม่ในอีกครู่"
+		}
 		_ = protocol.WriteMessage(stream, peerHelloResponse{
 			OK:    false,
-			Error: "ใส่รหัสผิดหลายครั้งเกินไป กรุณารอ " + waitText(wait) + " แล้วลองใหม่",
+			Error: msg,
 		})
 		_ = stream.Close()
 		// Let the reply reach the caller before tearing the session down.
 		time.AfterFunc(500*time.Millisecond, func() { _ = sess.Close() })
-		n.logger.Warn("p2p login refused: too many failed attempts", "remote", sess.RemoteAddr())
 		n.recordSecurityEvent(SecurityEvent{Kind: secEventLockedOut, DeviceID: hello.DeviceID, Name: hello.Name,
 			RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint, Detail: waitText(wait)})
 		return
 	}
 
-	matched, reqApproval := n.verifyIncomingAuth(hello.PairSecret)
+	// It must also not take over a device connected now with another certificate.
+	if idErr == nil {
+		idErr = n.identityConflict(hello)
+	}
+	if idErr != nil {
+		_ = protocol.WriteMessage(stream, peerHelloResponse{OK: false, Error: "การเชื่อมต่อถูกปฏิเสธ: ข้อมูลประจำตัวของอุปกรณ์ไม่ตรงกับใบรับรอง"})
+		_ = stream.Close()
+		time.AfterFunc(500*time.Millisecond, func() { _ = sess.Close() })
+		n.recordSecurityEvent(SecurityEvent{Kind: secEventRefused, DeviceID: hello.DeviceID, Name: hello.Name,
+			RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: sess.PeerFingerprint(), Detail: idErr.Error()})
+		return
+	}
+
+	matchedBy, reqApproval := n.verifyIncomingAuth(hello.PairSecret)
+	matched := matchedBy != ""
 	authorized := matched
 	// A wrong password counts as a guess. (An empty password in approval mode is a request for
 	// the owner to decide, not a guess.)
@@ -2590,6 +2785,7 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 	} else if matched {
 		n.authLimit.success(key)
 	}
+	releaseAttempt() // the result is recorded; waiting for the owner below is not a check
 
 	if reqApproval {
 		// When interactive approval mode is ON, ask the device owner on the Dashboard.
@@ -2597,7 +2793,7 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 		if hello.PairSecret != "" && !matched {
 			authorized = false
 		} else {
-			authorized = n.requestOwnerApproval(hello, sess.RemoteAddr())
+			authorized = n.requestOwnerApproval(hello, sess.RemoteAddr(), sess.PeerFingerprint() != "")
 		}
 	}
 
@@ -2612,7 +2808,6 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 		})
 		_ = stream.Close()
 		_ = sess.Close()
-		n.logger.Warn("rejected p2p peer connection", "peer_id", hello.PeerID, "remote", sess.RemoteAddr())
 		n.recordSecurityEvent(SecurityEvent{Kind: secEventRefused, DeviceID: hello.DeviceID, Name: hello.Name,
 			RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint, Detail: errMsg})
 		return
@@ -2636,10 +2831,22 @@ func (n *Node) handleIncomingSession(sess MuxSession) {
 
 	n.recordSecurityEvent(SecurityEvent{Kind: secEventIncoming, DeviceID: hello.DeviceID, Name: hello.Name,
 		RemoteAddr: sess.RemoteAddr(), Transport: sess.TransportName(), Fingerprint: hello.Fingerprint})
-	n.registerPeer(sess, hello, false)
+	if matchedBy == "" {
+		matchedBy = authByApproval
+	}
+	n.registerPeerAuthed(sess, hello, matchedBy)
 }
 
 func (n *Node) registerPeer(sess MuxSession, remotePeer peerHello, outbound bool) *connectedPeer {
+	return n.registerPeerAs(sess, remotePeer, outbound, "")
+}
+
+// registerPeerAuthed registers a device that connected here and logged in with authBy.
+func (n *Node) registerPeerAuthed(sess MuxSession, remotePeer peerHello, authBy string) *connectedPeer {
+	return n.registerPeerAs(sess, remotePeer, false, authBy)
+}
+
+func (n *Node) registerPeerAs(sess MuxSession, remotePeer peerHello, outbound bool, authBy string) *connectedPeer {
 	parent := n.rootCtx
 	if parent == nil {
 		parent = context.Background()
@@ -2662,6 +2869,10 @@ func (n *Node) registerPeer(sess MuxSession, remotePeer peerHello, outbound bool
 		session:      sess,
 		cancel:       cancel,
 		outbound:     outbound,
+		authBy:       authBy,
+	}
+	if fp := sess.PeerFingerprint(); fp != "" && strings.EqualFold(fp, remotePeer.Fingerprint) {
+		p.fpVerified = true
 	}
 
 	n.mu.Lock()
@@ -2713,12 +2924,26 @@ func (n *Node) rememberPeerLocked(p *connectedPeer) {
 	if devID == "" {
 		return
 	}
+	fp := p.fingerprint
+	if !p.fpVerified {
+		fp = "" // a claimed certificate is never pinned
+	}
+	if saved, same := n.knownDeviceLocked(devID, fp); saved && !same && !n.savedWithoutCertLocked(devID) {
+		// The saved device has a certificate and this device did not prove it: it claims the
+		// ID. Leave the saved entry, its address and its saved password alone. A device that
+		// was really reinstalled has to be removed from the saved list and added again. (An
+		// entry saved without a certificate is updated, but keeps no saved password: see below.)
+		go n.recordSecurityEvent(SecurityEvent{Kind: secEventFingerprint, DeviceID: devID, Name: p.name,
+			RemoteAddr: p.remoteAddr, Transport: p.transport, Fingerprint: p.fingerprint,
+			Detail: "connected device claims the ID of a saved device with another certificate; saved entry left unchanged"})
+		return
+	}
 	kp := config.KnownPeer{
 		DeviceID:      devID,
 		Name:          p.name,
 		OS:            p.osInfo,
 		VPNIP:         p.vpnIP,
-		Fingerprint:   p.fingerprint,
+		Fingerprint:   fp,
 		Version:       p.appVersion,
 		LastConnected: time.Now().UTC().Format(time.RFC3339),
 	}
@@ -2755,7 +2980,11 @@ func (n *Node) rememberPeerLocked(p *connectedPeer) {
 			if kp.WSURL == "" && !strings.Contains(strings.ToLower(prev.WSURL), ".trycloudflare.com") {
 				kp.WSURL = prev.WSURL
 			}
-			kp.SavedPassword = prev.SavedPassword
+			// The saved password stays with the certificate it was saved for. An entry saved
+			// without one that now adopts a certificate loses it: it is asked for once more.
+			if prev.Fingerprint != "" && strings.EqualFold(prev.Fingerprint, kp.Fingerprint) {
+				kp.SavedPassword = prev.SavedPassword
+			}
 			kp.Group = prev.Group
 			n.cfg.KnownPeers[i] = kp
 			updated = true
@@ -2852,15 +3081,20 @@ func (n *Node) serveIncomingClipboard(p *connectedPeer, stream io.ReadWriteClose
 		_ = stream.Close()
 		return
 	}
-	_ = remote.ServeClipboardStream(stream)
+	perm := n.permissions()
+	_ = remote.ServeClipboardStream(stream, perm.AllowInput && perm.AllowFiles)
 }
 
 func (n *Node) serveIncomingFiles(p *connectedPeer, stream io.ReadWriteCloser) {
 	// Reading and writing any file as SYSTEM/root is at least as much as mouse and keyboard
 	// control (a file dropped in a Startup folder runs at the next sign-in). A host shared as
 	// view-only does not hand it out.
-	if !n.cfg.AllowInput {
-		_ = protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: false, Error: "เครื่องปลายทางเปิดให้ดูหน้าจออย่างเดียว จึงโอนไฟล์ไม่ได้"})
+	if perm := n.permissions(); !perm.AllowInput || !perm.AllowFiles {
+		msg := "เครื่องปลายทางปิดการโอนไฟล์ไว้"
+		if !perm.AllowInput {
+			msg = "เครื่องปลายทางเปิดให้ดูหน้าจออย่างเดียว จึงโอนไฟล์ไม่ได้"
+		}
+		_ = protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: false, Error: msg})
 		_ = stream.Close()
 		return
 	}
@@ -2876,7 +3110,7 @@ func (n *Node) serveIncomingFiles(p *connectedPeer, stream io.ReadWriteCloser) {
 		p.activeConns.Add(-1)
 		n.untrackSession(ls)
 	}()
-	_ = remote.ServeFileStream(stream, &ls.sent, &ls.recv)
+	_ = remote.ServeFileStreamLogged(stream, &ls.sent, &ls.recv, n.fileActivity(p))
 }
 
 func (n *Node) serveIncomingTUN(p *connectedPeer, stream io.ReadWriteCloser) {
@@ -2980,7 +3214,13 @@ func (n *Node) serveIncomingScreen(p *connectedPeer, stream io.ReadWriteCloser, 
 		_ = stream.Close()
 	})
 	p.activeConns.Add(1)
+	mode := "view"
+	if n.cfg.AllowInput {
+		mode = "control"
+	}
+	n.activityStart(p, secEventScreen, mode)
 	defer func() {
+		n.activityEnd(p, secEventScreen)
 		p.activeConns.Add(-1)
 		n.untrackSession(ls)
 		_ = stream.Close()
@@ -3007,6 +3247,13 @@ func (n *Node) serveIncomingShell(ctx context.Context, p *connectedPeer, stream 
 		_ = stream.Close()
 		return
 	}
+	// The standard user signed in at the screen, APN's own rights, or refused at the sign-in screen.
+	as, err := remote.RemoteUser()
+	if err != nil {
+		_ = protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: false, Error: err.Error()})
+		_ = stream.Close()
+		return
+	}
 	if err := protocol.WriteMessage(stream, protocol.StreamOpenResponse{OK: true}); err != nil {
 		_ = stream.Close()
 		return
@@ -3017,13 +3264,19 @@ func (n *Node) serveIncomingShell(ctx context.Context, p *connectedPeer, stream 
 		_ = stream.Close()
 	})
 	p.activeConns.Add(1)
+	detail := ""
+	if as != nil {
+		detail = "as " + as.DisplayName()
+	}
+	n.activityStart(p, secEventTerminal, detail)
 	defer func() {
+		n.activityEnd(p, secEventTerminal)
 		cancel()
 		p.activeConns.Add(-1)
 		n.untrackSession(ls)
 	}()
 
-	_ = remote.ServeShellSession(shellCtx, stream, &ls.sent, &ls.recv)
+	_ = remote.ServeShellSessionAs(shellCtx, stream, &ls.sent, &ls.recv, as)
 }
 
 // OpenPeerStream opens an outbound Screen, Shell, or TCP stream to a connected P2P peer.
@@ -3092,12 +3345,17 @@ func (n *Node) SetPaused(paused bool) {
 }
 
 // DisconnectAllSessions immediately terminates all active incoming remote sessions.
+// The devices themselves are disconnected too: otherwise they could open new sessions at once
+// without logging in again.
 func (n *Node) DisconnectAllSessions() int {
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	count := len(n.sessions)
 	for _, ls := range n.sessions {
 		ls.closeFn()
+	}
+	n.mu.Unlock()
+	if dropped := n.dropInboundAuthedBy(authByPIN, authByPassword, authByApproval); count == 0 {
+		count = dropped
 	}
 	return count
 }
@@ -3465,6 +3723,8 @@ func (n *Node) Snapshot() NodeSnapshot {
 		RequireApproval:      reqApproval,
 		HideFromLAN:          n.cfg.HideFromLAN,
 		KeepLockedOnConnect:  n.cfg.KeepLockedOnConnect,
+		ActivityLog:          !n.cfg.ActivityLogOff,
+		Permissions:          HostPermissions{AllowScreen: n.cfg.AllowScreen, AllowInput: n.cfg.AllowInput, AllowFiles: !n.cfg.BlockFiles, AllowShell: n.cfg.AllowShell},
 		HideIP:               n.cfg.HideIP,
 		VirtualDisplay:       n.virtualDisplayInfoLocked(),
 		RelayReady:           relayReady,
@@ -3496,7 +3756,7 @@ func (n *Node) Snapshot() NodeSnapshot {
 			AllowScreen: n.cfg.AllowScreen,
 			AllowInput:  n.cfg.AllowInput,
 			AllowShell:  n.cfg.AllowShell,
-			AllowFiles:  true,
+			AllowFiles:  n.cfg.AllowInput && !n.cfg.BlockFiles,
 			HasFFmpeg:   bootstrap.HasFFmpeg(),
 		},
 		AllowedTargets:   targets,

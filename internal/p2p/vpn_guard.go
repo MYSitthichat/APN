@@ -188,7 +188,11 @@ func (n *Node) acceptVPNPacket(p *connectedPeer, pkt []byte) bool {
 	n.mu.RLock()
 	ownIP := n.vpnIP
 	reverse := n.cfg != nil && n.cfg.AllowReverseAccess
+	paused := n.paused
 	n.mu.RUnlock()
+	if paused && !p.outbound {
+		return false // remote access paused: a device connected here reaches nothing, VPN included
+	}
 	peerIP := net.ParseIP(p.vpnIP).To4()
 	self := net.ParseIP(ownIP).To4()
 	if peerIP == nil || self == nil || !in.src.Equal(peerIP) || !in.dst.Equal(self) {

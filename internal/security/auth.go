@@ -51,31 +51,21 @@ func GenerateDigits(n int, noLeadingZero bool) (string, error) {
 	return b.String(), nil
 }
 
-// HashPassword hashes a user-chosen permanent password with a random 16-byte salt.
-func HashPassword(raw string) (string, error) {
-	if raw == "" {
-		return "", nil
-	}
-	salt := make([]byte, 16)
-	if _, err := rand.Read(salt); err != nil {
-		return "", err
-	}
-	saltHex := hex.EncodeToString(salt)
-	sum := sha256.Sum256([]byte(saltHex + ":" + raw))
-	return saltedHashPrefix + saltHex + ":" + hex.EncodeToString(sum[:]), nil
-}
-
 // HashToken hashes a raw token with SHA-256 for safe storage in server configuration.
 func HashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
 	return hashPrefix + hex.EncodeToString(sum[:])
 }
 
-// VerifyToken verifies a presented raw token/password against a stored hash ("sha256s:...", "sha256:...", or raw).
+// VerifyToken verifies a presented raw token/password against a stored hash ("$argon2id$...",
+// "sha256s:..." from older versions, "sha256:...", or raw).
 // Constant-time comparison is always used to prevent timing side-channels.
 func VerifyToken(presented, stored string) bool {
 	if presented == "" || stored == "" {
 		return false
+	}
+	if strings.HasPrefix(stored, argon2Prefix) {
+		return verifyArgon2(presented, stored)
 	}
 	if strings.HasPrefix(stored, saltedHashPrefix) {
 		rest := strings.TrimPrefix(stored, saltedHashPrefix)

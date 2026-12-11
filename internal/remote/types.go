@@ -233,7 +233,9 @@ func ServeScreenSession(stream io.ReadWriteCloser, opts StreamOptions) error {
 				opts.BytesRecv.Add(int64(len(payload) + 5))
 			}
 			if fType == protocol.FrameTypeClipboard {
-				if opts.AllowInput && len(payload) > 1 {
+				// Text and images only: file lists go through the clipboard stream, which checks
+				// that file transfer is allowed.
+				if opts.AllowInput && len(payload) > 1 && payload[0] <= 3 {
 					kind := payload[0]
 					data := append([]byte(nil), payload[1:]...)
 					go func() {

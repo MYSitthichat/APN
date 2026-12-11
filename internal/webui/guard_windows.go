@@ -12,6 +12,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"relayvpn/internal/actas"
 )
 
 var procGetExtendedTcpTable = windows.NewLazySystemDLL("iphlpapi.dll").NewProc("GetExtendedTcpTable")
@@ -20,68 +22,75 @@ const (
 	afINET                     = 2
 	tcpTableOwnerPIDConnection = 4
 	sidLocalSystem             = "S-1-5-18"
-	sidAdministrators          = "S-1-5-32-544"
 )
 
 // callerAllowed finds the process owning the client end of a loopback TCP connection
 // (GetExtendedTcpTable) and allows this process, processes of this process's account, SYSTEM,
-// and the user logged on to the active console session.
-func callerAllowed(r *http.Request) (bool, string) {
+// and the user logged on to the active console session. A console user who is not an
+// administrator while APN runs as another account (the SYSTEM service) is returned as limited:
+// local files are then opened with that user's own rights.
+func callerAllowed(r *http.Request) (bool, *actas.User, string) {
 	ip, cport, sport, ok := localConnPorts(r)
 	if !ok || ip.To4() == nil {
-		return false, "not an IPv4 loopback connection"
+		return false, nil, "not an IPv4 loopback connection"
 	}
 	pid, ok := tcpOwnerPID(cport, sport)
 	if !ok {
-		return false, "cannot identify the calling process"
+		return false, nil, "cannot identify the calling process"
 	}
 	if int(pid) == os.Getpid() {
-		return true, ""
+		return true, nil, ""
 	}
 	sid, admin, err := processUser(pid)
 	if err != nil {
-		return false, "cannot read the calling account: " + err.Error()
+		return false, nil, "cannot read the calling account: " + err.Error()
 	}
-	for _, a := range allowedSIDs() {
-		if sid == a {
-			return true, ""
+	selfSID, consoleSID := callerSIDs()
+	switch {
+	case sid == sidLocalSystem || sid == selfSID:
+		return true, nil, ""
+	case admin:
+		// Members of Administrators (even non-elevated, e.g. over RDP) could take over the
+		// SYSTEM service anyway, so they are allowed with full rights.
+		return true, nil, ""
+	case sid == consoleSID && consoleSID != "":
+		u, err := actas.ConsoleUser(sid)
+		if err != nil {
+			return false, nil, "cannot act as the console user: " + err.Error()
 		}
+		return true, u, ""
 	}
-	// Members of Administrators (even non-elevated, e.g. over RDP) could take over the SYSTEM
-	// service anyway, so they are allowed too.
-	if admin {
-		return true, ""
-	}
-	return false, fmt.Sprintf("account %s is not allowed", sid)
+	return false, nil, fmt.Sprintf("account %s is not allowed", sid)
 }
 
 var (
-	allowedMu   sync.Mutex
-	allowedList []string
-	allowedAt   time.Time
+	allowedMu  sync.Mutex
+	selfSIDc   string
+	consoleSID string
+	allowedAt  time.Time
 )
 
-// allowedSIDs: our own account, SYSTEM, and the active console user (resolved only when we run as
-// SYSTEM, which is what WTSQueryUserToken requires). Cached briefly; the console user can change.
-func allowedSIDs() []string {
+// callerSIDs: our own account and the active console user (resolved only when we run as SYSTEM,
+// which is what WTSQueryUserToken requires). Cached briefly; the console user can change.
+func callerSIDs() (self, console string) {
 	allowedMu.Lock()
 	defer allowedMu.Unlock()
-	if time.Since(allowedAt) < 5*time.Second && allowedList != nil {
-		return allowedList
+	if time.Since(allowedAt) < 5*time.Second && selfSIDc != "" {
+		return selfSIDc, consoleSID
 	}
-	list := []string{sidLocalSystem}
+	selfSIDc, consoleSID = "", ""
 	if tu, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil {
-		list = append(list, tu.User.Sid.String())
+		selfSIDc = tu.User.Sid.String()
 	}
 	var tok windows.Token
 	if err := windows.WTSQueryUserToken(windows.WTSGetActiveConsoleSessionId(), &tok); err == nil {
 		if tu, err := tok.GetTokenUser(); err == nil {
-			list = append(list, tu.User.Sid.String())
+			consoleSID = tu.User.Sid.String()
 		}
 		_ = tok.Close()
 	}
-	allowedList, allowedAt = list, time.Now()
-	return list
+	allowedAt = time.Now()
+	return selfSIDc, consoleSID
 }
 
 // processUser returns the caller's account SID and whether its token lists the Administrators
@@ -101,16 +110,7 @@ func processUser(pid uint32) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	admin := false
-	if tg, err := tok.GetTokenGroups(); err == nil {
-		for _, g := range tg.AllGroups() {
-			if g.Sid.String() == sidAdministrators {
-				admin = true
-				break
-			}
-		}
-	}
-	return tu.User.Sid.String(), admin, nil
+	return tu.User.Sid.String(), actas.TokenIsAdmin(tok), nil
 }
 
 // tcpOwnerPID returns the PID owning the IPv4 TCP connection 127.0.0.1:clientPort -> :serverPort.

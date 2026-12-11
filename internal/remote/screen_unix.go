@@ -130,7 +130,10 @@ func (u *unixCapturer) captureLinux() (*image.RGBA, error) {
 	//  - On Wayland: grim / spectacle / gnome-screenshot first, then Xwayland pure-Go X11 / ffmpeg / scrot / import
 	var order []string
 	if isLinuxWayland() {
-		order = []string{"grim", "spectacle", "gnome-screenshot", "x11", "ffmpeg", "scrot", "maim", "import"}
+		// The X11 tools (pure-Go X11, ffmpeg x11grab, scrot, maim, import) see only Xwayland on
+		// a Wayland session: a black picture that looks like success. GNOME's own screen cast
+		// comes first.
+		order = []string{"mutter", "grim", "spectacle", "gnome-screenshot"}
 	} else {
 		order = []string{"x11", "ffmpeg", "scrot", "maim", "import", "gnome-screenshot", "grim"}
 	}
@@ -163,13 +166,21 @@ func (u *unixCapturer) captureLinux() (*image.RGBA, error) {
 	}
 	disp, xauth := detectLinuxDisplayEnv()
 	if isLinuxWayland() {
-		return nil, fmt.Errorf("Linux เครื่องนี้ใช้โหมด Wayland ซึ่งบล็อกการจับภาพหน้าจอ (แนะนำเลือก 'Ubuntu on Xorg' ตอน Login หรือรัน sudo sed -i 's/^#WaylandEnable=false/WaylandEnable=false/' /etc/gdm3/custom.conf แล้วรีสตาร์ท) — [%s] %s", disp, detail)
+		return nil, fmt.Errorf("จับภาพหน้าจอ Wayland ของเครื่องนี้ไม่ได้ — [%s] %s", disp, detail)
 	}
 	return nil, fmt.Errorf("ไม่สามารถจับภาพหน้าจอ Linux ได้ (DISPLAY=%s XAUTH=%v — แนะนำติดตั้ง sudo apt install ffmpeg xdotool) — %s", disp, xauth != "", detail)
 }
 
 func runLinuxCaptureBackend(backend string) (*image.RGBA, error) {
 	switch backend {
+	case "mutter":
+		img, err := captureWaylandFrame()
+		if err == nil {
+			sizeMu.Lock()
+			lastW, lastH = img.Rect.Dx(), img.Rect.Dy()
+			sizeMu.Unlock()
+		}
+		return img, err
 	case "x11":
 		return captureX11Native()
 	case "grim":

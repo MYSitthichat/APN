@@ -73,6 +73,23 @@ type relayHub struct {
 	max     int
 	perHost int
 	salt    []byte
+	// Sessions open now per viewer source, and per (host, source): one viewer cannot take all
+	// of a host's relay slots, or the whole relay.
+	bySource map[string]int
+	byPair   map[string]int
+}
+
+const (
+	maxRelayPerSource     = 8
+	maxRelayPerSourceHost = 2
+)
+
+// relaySourceKey identifies a viewer by its address; an IPv6 client usually controls a whole /64.
+func relaySourceKey(ip string) string {
+	if p := net.ParseIP(ip); p != nil && p.To4() == nil {
+		return p.Mask(net.CIDRMask(64, 128)).String() + "/64"
+	}
+	return ip
 }
 
 func newRelayHub(max, perHost int) *relayHub {
@@ -85,11 +102,13 @@ func newRelayHub(max, perHost int) *relayHub {
 	salt := make([]byte, 32)
 	_, _ = rand.Read(salt)
 	return &relayHub{
-		hosts:   make(map[string]*relayHost),
-		pending: make(map[string]*relayPending),
-		max:     max,
-		perHost: perHost,
-		salt:    salt,
+		hosts:    make(map[string]*relayHost),
+		pending:  make(map[string]*relayPending),
+		max:      max,
+		perHost:  perHost,
+		salt:     salt,
+		bySource: make(map[string]int),
+		byPair:   make(map[string]int),
 	}
 }
 
@@ -209,6 +228,8 @@ func (s *Server) handleRelayConnect(w http.ResponseWriter, r *http.Request) {
 	tok := hex.EncodeToString(token)
 	p := &relayPending{deviceID: id, hostConn: make(chan net.Conn, 1)}
 
+	src := relaySourceKey(clientIP(r))
+	pair := id + "|" + src
 	hub.mu.Lock()
 	h := hub.hosts[id]
 	switch {
@@ -216,16 +237,19 @@ func (s *Server) handleRelayConnect(w http.ResponseWriter, r *http.Request) {
 		hub.mu.Unlock()
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": "device is not reachable through the relay"})
 		return
-	case hub.active >= hub.max || h.sessions >= hub.perHost:
+	case hub.active >= hub.max || h.sessions >= hub.perHost ||
+		hub.bySource[src] >= maxRelayPerSource || hub.byPair[pair] >= maxRelayPerSourceHost:
 		hub.mu.Unlock()
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "error": "relay is busy"})
 		return
 	}
 	hub.active++
 	h.sessions++
+	hub.bySource[src]++
+	hub.byPair[pair]++
 	hub.pending[tok] = p
 	mac := hmac.New(sha256.New, hub.salt)
-	mac.Write([]byte(id + "|" + clientIP(r)))
+	mac.Write([]byte(pair))
 	offer := relayOffer{Session: tok, From: hex.EncodeToString(mac.Sum(nil)[:8])}
 	select {
 	case h.notify <- offer:
@@ -237,6 +261,12 @@ func (s *Server) handleRelayConnect(w http.ResponseWriter, r *http.Request) {
 		delete(hub.pending, tok)
 		hub.active--
 		h.sessions--
+		if hub.bySource[src]--; hub.bySource[src] <= 0 {
+			delete(hub.bySource, src)
+		}
+		if hub.byPair[pair]--; hub.byPair[pair] <= 0 {
+			delete(hub.byPair, pair)
+		}
 		hub.mu.Unlock()
 	}
 

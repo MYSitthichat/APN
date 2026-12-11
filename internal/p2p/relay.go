@@ -232,7 +232,7 @@ func (n *Node) joinRelay(ctx context.Context, rdvURL, session, from string) {
 	if from == "" {
 		remote = relayRemotePrefix + "unknown"
 	}
-	n.handleIncomingSession(WrapYamux(ym, remote, transportRelay))
+	n.handleIncomingSession(WrapYamux(ym, remote, transportRelay, connPeerFingerprint(tc)))
 }
 
 // dialRelayPeer reaches devID through the relay. expectedFP must be known: the relay must not
@@ -277,5 +277,5 @@ func (n *Node) dialRelayPeer(ctx context.Context, rdvURL, devID, pairSecret, exp
 		_ = tc.Close()
 		return PeerInfo{}, err
 	}
-	return n.completeOutboundHandshake(ctx, WrapYamux(ym, "relay", transportRelay), pairSecret, tryQUICUpgrade)
+	return n.completeOutboundHandshake(ctx, WrapYamux(ym, "relay", transportRelay, connPeerFingerprint(tc)), pairSecret, tryQUICUpgrade)
 }

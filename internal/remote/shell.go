@@ -5,28 +5,37 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
-	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"relayvpn/internal/actas"
 )
 
-// ServeShellSession runs an interactive local shell and pipes stdin/stdout/stderr over stream.
+// ServeShellSession runs an interactive local shell and pipes stdin/stdout/stderr over stream,
+// with the rights RemoteUser gives a device connected over the network.
 func ServeShellSession(ctx context.Context, stream io.ReadWriteCloser, bytesSent, bytesRecv *atomic.Int64) error {
+	as, err := RemoteUser()
+	if err != nil {
+		_, _ = io.WriteString(stream, err.Error()+"\n")
+		_ = stream.Close()
+		return err
+	}
+	return ServeShellSessionAs(ctx, stream, bytesSent, bytesRecv, as)
+}
+
+// ServeShellSessionAs is ServeShellSession with the shell started as as (nil: APN's own rights).
+func ServeShellSessionAs(ctx context.Context, stream io.ReadWriteCloser, bytesSent, bytesRecv *atomic.Int64, as *actas.User) error {
 	shellCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	var cmd *exec.Cmd
-	if runtime.GOOS == "windows" {
-		cmd = exec.CommandContext(shellCtx, "powershell.exe", "-NoLogo", "-NoProfile", "-Command", "-")
-	} else {
-		shellBin := "/bin/sh"
-		if _, err := exec.LookPath("/bin/bash"); err == nil {
-			shellBin = "/bin/bash"
-		}
-		cmd = exec.CommandContext(shellCtx, shellBin)
+	cmd, release, err := shellCommand(shellCtx, as)
+	if err != nil {
+		_, _ = io.WriteString(stream, "เปิด Terminal ไม่ได้: "+err.Error()+"\n")
+		_ = stream.Close()
+		return fmt.Errorf("start shell: %w", err)
 	}
+	defer release()
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -54,10 +63,20 @@ func ServeShellSession(ctx context.Context, stream io.ReadWriteCloser, bytesSent
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 	if err != nil {
+		_, _ = io.WriteString(stream, "เปิด Terminal ไม่ได้: "+err.Error()+"\n")
+		_ = stream.Close()
 		return fmt.Errorf("start shell: %w", err)
 	}
 
 	var writeMu sync.Mutex
+	if as != nil {
+		// Before any shell output, so the person at the other end knows why system folders and
+		// commands that need an administrator are refused.
+		banner := fmt.Sprintf("APN: Terminal นี้ใช้สิทธิ์ของผู้ใช้ %s ที่ลงชื่อเข้าใช้หน้าจอเครื่องนี้ (ไม่ใช่ผู้ดูแลระบบ)\n", as.DisplayName())
+		writeMu.Lock()
+		_, _ = io.WriteString(stream, banner)
+		writeMu.Unlock()
+	}
 	writeOut := func(r io.Reader) {
 		buf := make([]byte, 8192)
 		for {

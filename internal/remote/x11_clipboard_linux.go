@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,7 @@ type x11ClipOwner struct {
 	owned      bool
 	isImage    bool
 	data       []byte
+	files      []string // a copied file list (data then holds the paths as text)
 	transfers  map[incrKey]*incrTransfer
 }
 
@@ -65,6 +67,8 @@ type x11ClipAtoms struct {
 	atom      xproto.Atom
 	incr      xproto.Atom
 	prop      xproto.Atom
+	gnomeCopy xproto.Atom // x-special/gnome-copied-files: GNOME Files, Nemo, Caja
+	uriList   xproto.Atom // text/uri-list: Dolphin, Thunar and others
 }
 
 var linuxX11Clip x11ClipOwner
@@ -94,6 +98,8 @@ func loadClipAtoms(conn *xgb.Conn) (x11ClipAtoms, error) {
 		{&a.atom, "ATOM"},
 		{&a.incr, "INCR"},
 		{&a.prop, "APN_CLIP_DATA"},
+		{&a.gnomeCopy, "x-special/gnome-copied-files"},
+		{&a.uriList, "text/uri-list"},
 	} {
 		v, err := internAtom(conn, it.name)
 		if err != nil {
@@ -256,6 +262,7 @@ func (c *x11ClipOwner) handleSelectionRequest(conn *xgb.Conn, atoms x11ClipAtoms
 	owned := c.owned && c.conn == conn
 	isImg := c.isImage
 	payload := c.data // never mutated in place; x11WriteClipboard replaces the slice
+	files := c.files
 	maxInline := c.maxInline
 	c.mu.Unlock()
 
@@ -272,7 +279,9 @@ func (c *x11ClipOwner) handleSelectionRequest(conn *xgb.Conn, atoms x11ClipAtoms
 		switch {
 		case req.Target == atoms.targets:
 			var supported []xproto.Atom
-			if isImg {
+			if files != nil {
+				supported = []xproto.Atom{atoms.targets, atoms.gnomeCopy, atoms.uriList, atoms.utf8, atoms.textPlain, atoms.str}
+			} else if isImg {
 				supported = []xproto.Atom{atoms.targets, atoms.imagePNG}
 			} else {
 				supported = []xproto.Atom{atoms.targets, atoms.utf8, atoms.textUTF8, atoms.textPlain, atoms.text, atoms.str}
@@ -284,6 +293,12 @@ func (c *x11ClipOwner) handleSelectionRequest(conn *xgb.Conn, atoms x11ClipAtoms
 			if xproto.ChangePropertyChecked(conn, xproto.PropModeReplace, req.Requestor, prop, atoms.atom, 32, uint32(len(supported)), buf).Check() == nil {
 				notify.Property = prop
 			}
+		case files != nil && req.Target == atoms.gnomeCopy:
+			dataType = atoms.gnomeCopy
+			payload = []byte("copy\n" + strings.Join(fileURIs(files), "\n"))
+		case files != nil && req.Target == atoms.uriList:
+			dataType = atoms.uriList
+			payload = []byte(strings.Join(fileURIs(files), "\r\n") + "\r\n")
 		case isImg && req.Target == atoms.imagePNG:
 			dataType = atoms.imagePNG
 		case !isImg && (req.Target == atoms.utf8 || req.Target == atoms.str || req.Target == atoms.text || req.Target == atoms.textPlain || req.Target == atoms.textUTF8):
@@ -367,20 +382,33 @@ func x11WriteClipboard(isImage bool, data []byte) error {
 	}
 	linuxX11Clip.isImage = isImage
 	linuxX11Clip.data = append([]byte(nil), data...)
-	linuxX11Clip.owned = true
+	linuxX11Clip.files = nil
+	return linuxX11Clip.takeOwnershipLocked()
+}
 
-	if err := xproto.SetSelectionOwnerChecked(
-		linuxX11Clip.conn,
-		linuxX11Clip.win,
-		linuxX11Clip.atoms.clipboard,
-		xproto.TimeCurrentTime,
-	).Check(); err != nil {
-		linuxX11Clip.closeConnLocked()
+// x11WriteClipboardFiles offers a copied file list, as GNOME Files' Copy does.
+func x11WriteClipboardFiles(paths []string) error {
+	linuxX11Clip.mu.Lock()
+	defer linuxX11Clip.mu.Unlock()
+
+	if err := linuxX11Clip.ensureConnLocked(); err != nil {
+		return err
+	}
+	linuxX11Clip.isImage = false
+	linuxX11Clip.data = []byte(strings.Join(paths, "\n"))
+	linuxX11Clip.files = append([]string{}, paths...)
+	return linuxX11Clip.takeOwnershipLocked()
+}
+
+func (c *x11ClipOwner) takeOwnershipLocked() error {
+	c.owned = true
+	if err := xproto.SetSelectionOwnerChecked(c.conn, c.win, c.atoms.clipboard, xproto.TimeCurrentTime).Check(); err != nil {
+		c.closeConnLocked()
 		return err
 	}
 	// Confirm we actually became the owner before reporting success.
-	if rep, err := xproto.GetSelectionOwner(linuxX11Clip.conn, linuxX11Clip.atoms.clipboard).Reply(); err != nil || rep.Owner != linuxX11Clip.win {
-		linuxX11Clip.owned = false
+	if rep, err := xproto.GetSelectionOwner(c.conn, c.atoms.clipboard).Reply(); err != nil || rep.Owner != c.win {
+		c.owned = false
 		return errors.New("could not take X11 clipboard ownership")
 	}
 	return nil
@@ -388,11 +416,12 @@ func x11WriteClipboard(isImage bool, data []byte) error {
 
 // clipReader reads the CLIPBOARD selection owned by another application over its own connection.
 type clipReader struct {
-	conn   *xgb.Conn
-	win    xproto.Window
-	atoms  x11ClipAtoms
-	events chan xgb.Event
-	done   chan struct{}
+	conn    *xgb.Conn
+	win     xproto.Window
+	atoms   x11ClipAtoms
+	events  chan xgb.Event
+	done    chan struct{}
+	targets map[xproto.Atom]bool // what the owner offers (hasTarget)
 }
 
 // pump forwards every X event into r.events until the connection closes, so each step below
@@ -532,61 +561,107 @@ func x11ReadClipboard() (byte, []byte, error) {
 	}
 	linuxX11Clip.mu.Unlock()
 
+	var (
+		kind byte
+		data []byte
+	)
+	err := withClipReader(func(r *clipReader) error {
+		atoms := r.atoms
+		// Probe TARGETS first so a PNG image is preferred, otherwise UTF8_STRING/STRING text.
+		if r.hasTarget(atoms.imagePNG) {
+			if pngBytes, ok := r.readTarget(atoms.imagePNG); ok && len(pngBytes) > 16 {
+				kind, data = 1, pngBytes
+				return nil
+			}
+		}
+		if txtBytes, ok := r.readTarget(atoms.utf8); ok && len(txtBytes) > 0 {
+			kind, data = 0, txtBytes
+			return nil
+		}
+		if txtBytes, ok := r.readTarget(atoms.str); ok && len(txtBytes) > 0 {
+			kind, data = 0, txtBytes
+			return nil
+		}
+		return errors.New("คลิปบอร์ดว่างเปล่า")
+	})
+	return kind, data, err
+}
+
+// x11ReadClipboardFiles reads a file list another app copied; ok is false when there is none.
+func x11ReadClipboardFiles() ([]string, bool) {
+	linuxX11Clip.mu.Lock()
+	if linuxX11Clip.owned && linuxX11Clip.files != nil {
+		out := append([]string{}, linuxX11Clip.files...)
+		linuxX11Clip.mu.Unlock()
+		return out, true
+	}
+	linuxX11Clip.mu.Unlock()
+	var paths []string
+	_ = withClipReader(func(r *clipReader) error {
+		for _, t := range []xproto.Atom{r.atoms.gnomeCopy, r.atoms.uriList} {
+			if !r.hasTarget(t) {
+				continue
+			}
+			if data, ok := r.readTarget(t); ok {
+				if paths = parseURIList(string(data)); len(paths) > 0 {
+					return nil
+				}
+			}
+		}
+		return nil
+	})
+	return paths, len(paths) > 0
+}
+
+// withClipReader connects to the active X display and runs fn with a reader for the CLIPBOARD
+// selection another application owns.
+func withClipReader(fn func(r *clipReader) error) error {
 	conn, _, err := dialActiveX11ForClip()
 	if err != nil {
-		return 0, nil, err
+		return err
 	}
 	defer conn.Close()
 
 	setup := xproto.Setup(conn)
 	if setup == nil || len(setup.Roots) == 0 {
-		return 0, nil, errors.New("X11 server has no screens")
+		return errors.New("X11 server has no screens")
 	}
 	atoms, err := loadClipAtoms(conn)
 	if err != nil {
-		return 0, nil, err
+		return err
 	}
 	ownerRep, err := xproto.GetSelectionOwner(conn, atoms.clipboard).Reply()
 	if err != nil || ownerRep.Owner == 0 {
-		return 0, nil, errors.New("คลิปบอร์ดว่างเปล่า")
+		return errors.New("คลิปบอร์ดว่างเปล่า")
 	}
 
 	win, err := xproto.NewWindowId(conn)
 	if err != nil {
-		return 0, nil, err
+		return err
 	}
 	root := setup.DefaultScreen(conn).Root
 	// PropertyChange events on our window are needed to receive INCR chunks.
 	if err := xproto.CreateWindowChecked(conn, 0, win, root, 0, 0, 1, 1, 0, xproto.WindowClassInputOnly, 0,
 		xproto.CwEventMask, []uint32{xproto.EventMaskPropertyChange}).Check(); err != nil {
-		return 0, nil, err
+		return err
 	}
 	defer xproto.DestroyWindow(conn, win)
 
 	r := &clipReader{conn: conn, win: win, atoms: atoms, events: make(chan xgb.Event, 256), done: make(chan struct{})}
 	defer close(r.done) // runs before conn.Close, so pump never stays blocked on a full channel
 	go r.pump()
+	return fn(r)
+}
 
-	// Probe TARGETS first so a PNG image is preferred, otherwise UTF8_STRING/STRING text.
-	hasPNG := false
-	if rawTargets, ok := r.readTarget(atoms.targets); ok && len(rawTargets) >= 4 {
-		for i := 0; i+4 <= len(rawTargets); i += 4 {
-			if xproto.Atom(binary.LittleEndian.Uint32(rawTargets[i:i+4])) == atoms.imagePNG {
-				hasPNG = true
-				break
+// hasTarget reports whether the owner offers target (TARGETS is asked once per reader).
+func (r *clipReader) hasTarget(target xproto.Atom) bool {
+	if r.targets == nil {
+		r.targets = map[xproto.Atom]bool{}
+		if raw, ok := r.readTarget(r.atoms.targets); ok {
+			for i := 0; i+4 <= len(raw); i += 4 {
+				r.targets[xproto.Atom(binary.LittleEndian.Uint32(raw[i:i+4]))] = true
 			}
 		}
 	}
-	if hasPNG {
-		if pngBytes, ok := r.readTarget(atoms.imagePNG); ok && len(pngBytes) > 16 {
-			return 1, pngBytes, nil
-		}
-	}
-	if txtBytes, ok := r.readTarget(atoms.utf8); ok && len(txtBytes) > 0 {
-		return 0, txtBytes, nil
-	}
-	if txtBytes, ok := r.readTarget(atoms.str); ok && len(txtBytes) > 0 {
-		return 0, txtBytes, nil
-	}
-	return 0, nil, errors.New("คลิปบอร์ดว่างเปล่า")
+	return r.targets[target]
 }

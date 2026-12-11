@@ -101,6 +101,9 @@ type PeerConfig struct {
 	// KeepLockedOnConnect: a viewer allowed to control does not unlock a locked GNOME Wayland
 	// screen (by default it does, and the screen is locked again when the viewer leaves).
 	KeepLockedOnConnect bool `json:"keep_locked_on_connect,omitempty"`
+	// ActivityLogOff stops logging what connected devices do here (screen, Terminal, files).
+	// Connections, refusals and security warnings are still logged.
+	ActivityLogOff bool `json:"activity_log_off,omitempty"`
 	// HideIP keeps this machine's IP address from the other side: no direct UDP with internet
 	// addresses, connections go through the rendezvous relay (and, as a host, also the 443 tunnel).
 	HideIP bool `json:"hide_ip,omitempty"`
@@ -114,6 +117,9 @@ type PeerConfig struct {
 	AllowScreen           bool            `json:"allow_screen"`
 	AllowInput            bool            `json:"allow_input"`
 	AllowShell            bool            `json:"allow_shell"`
+	// BlockFiles turns file transfer off while control stays on. (A negative switch so configs
+	// written before it existed keep file transfer.) Files also need AllowInput.
+	BlockFiles bool `json:"block_files,omitempty"`
 	// AllowReverseAccess lets a device that THIS machine connected to open screen, shell, files,
 	// clipboard or TCP tunnels back on this machine. Off by default: otherwise connecting to a
 	// stranger's ID (e.g. a fake "support" request) handed them full control of this computer
@@ -226,7 +232,9 @@ func DefaultPeerConfig(dir string) (*PeerConfig, error) {
 		EnableBridge:   true,
 		AllowScreen:    true,
 		AllowInput:     true,
-		AllowShell:     true,
+		// The remote Terminal runs as SYSTEM/root: off until the owner turns it on, so a leaked
+		// password alone does not give a root shell. Machines set up earlier keep their setting.
+		AllowShell:     false,
 		AllowedTargets: targets,
 	}, nil
 }
