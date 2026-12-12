@@ -3,6 +3,8 @@
 package remote
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -31,15 +33,18 @@ func dropAtPoint(x, y float64, paths []string) (string, error) {
 		return dropPasted, clickPaste(x, y, paths)
 	}
 	ok, err := xdndDrop(x, y, paths)
-	if err != nil || !ok {
-		return "", err
+	if err != nil {
+		return "", fmt.Errorf("ส่งไฟล์ให้หน้าต่างตรงนั้นไม่ได้ (X11): %w", err)
+	}
+	if !ok {
+		return "", errors.New("หน้าต่างตรงที่ปล่อยไม่รับไฟล์ที่ลากมาวาง (X11)")
 	}
 	return dropDropped, nil
 }
 
 func clickPaste(x, y float64, paths []string) error {
 	if err := ApplyClipboardPayload(ClipKindFiles, EncodeClipFiles(paths)); err != nil {
-		return err
+		return fmt.Errorf("ใส่ไฟล์ในคลิปบอร์ดของเครื่องนั้นไม่ได้ (Wayland): %w", err)
 	}
 	time.Sleep(200 * time.Millisecond) // wl-copy takes the selection (on GNOME it needs focus briefly)
 	_ = ApplyInputEvent(InputEvent{Type: "mouse_move", X: x, Y: y})

@@ -52,8 +52,13 @@ func dropFiles(x, y float64, paths []string, as *actas.User) (FileResponse, erro
 	if err != nil {
 		return FileResponse{}, err
 	}
-	if kind, err := dropAtPoint(x, y, staged); err == nil && kind != "" {
+	kind, err := dropAtPoint(x, y, staged)
+	if err == nil && kind != "" {
 		return FileResponse{OK: true, Target: kind}, nil
+	}
+	why := "" // shown to the viewer: why the files went to Downloads instead
+	if err != nil {
+		why = err.Error()
 	}
 	dir := userFolderPath("downloads")
 	if dir == "" {
@@ -81,8 +86,10 @@ func dropFiles(x, y float64, paths []string, as *actas.User) (FileResponse, erro
 	if dir == "" {
 		dir = filepath.Dir(staged[0])
 	}
-	_ = ApplyClipboardPayload(ClipKindFiles, EncodeClipFiles(moved))
-	return FileResponse{OK: true, Target: dropFallback, Path: dir}, nil
+	if cerr := ApplyClipboardPayload(ClipKindFiles, EncodeClipFiles(moved)); cerr != nil && why == "" {
+		why = cerr.Error()
+	}
+	return FileResponse{OK: true, Target: dropFallback, Path: dir, Error: why}, nil
 }
 
 // stagedPaths accepts only paths inside a clipboard stage (a remote device can drop only what it

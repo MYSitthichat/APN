@@ -68,6 +68,43 @@ func EnsureLinuxClipboardTools(ctx context.Context, logger *slog.Logger) {
 	})
 }
 
+var waylandClipOnce sync.Once
+
+// EnsureWaylandClipboardTools installs wl-clipboard when a Wayland session needs it now. The
+// check at start (EnsureLinuxClipboardTools) finds no Wayland session when APN starts at boot,
+// before anyone signs in, so it is asked again when the clipboard is used. Once per process, in
+// the background, only as root with apt.
+func EnsureWaylandClipboardTools(ctx context.Context) {
+	waylandClipOnce.Do(func() {
+		if os.Geteuid() != 0 {
+			return
+		}
+		if _, err := exec.LookPath("wl-copy"); err == nil {
+			return
+		}
+		apt, err := exec.LookPath("apt-get")
+		if err != nil {
+			return
+		}
+		go func() {
+			ictx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+			defer cancel()
+			env := append(os.Environ(), "DEBIAN_FRONTEND=noninteractive")
+			args := []string{"install", "-y", "-qq", "--no-install-recommends", "wl-clipboard"}
+			cmd := exec.CommandContext(ictx, apt, args...)
+			cmd.Env = env
+			if cmd.Run() != nil {
+				upd := exec.CommandContext(ictx, apt, "update", "-qq")
+				upd.Env = env
+				_ = upd.Run()
+				cmd = exec.CommandContext(ictx, apt, args...)
+				cmd.Env = env
+				_ = cmd.Run()
+			}
+		}()
+	})
+}
+
 func waylandSessionPresent() bool {
 	matches, _ := os.ReadDir("/run/user")
 	for _, m := range matches {

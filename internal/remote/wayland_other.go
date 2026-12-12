@@ -23,6 +23,8 @@ func applyWaylandInput(_ InputEvent) (bool, error) { return false, nil }
 
 func waylandCaptureActive() bool { return false }
 
+func setWaylandSelection(map[string][]byte) bool { return false }
+
 func waylandDesktop() bool { return false }
 
 func waylandStreamSize() (int, int, bool) { return 0, 0, false }

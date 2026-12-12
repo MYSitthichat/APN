@@ -10,6 +10,9 @@ import (
 // EnsureLinuxClipboardTools is a no-op outside Linux.
 func EnsureLinuxClipboardTools(_ context.Context, _ *slog.Logger) {}
 
+// EnsureWaylandClipboardTools is a no-op outside Linux.
+func EnsureWaylandClipboardTools(_ context.Context) {}
+
 // EnsureWaylandCaptureTools is a no-op outside Linux.
 func EnsureWaylandCaptureTools(_ context.Context, _ *slog.Logger) {}
 

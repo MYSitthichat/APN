@@ -4,12 +4,15 @@ package remote
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"runtime"
 	"strings"
 	"time"
+
+	"relayvpn/internal/bootstrap"
 )
 
 // ReadClipboard reads the current Linux/macOS system clipboard (PNG screenshot or UTF-8 text).
@@ -22,6 +25,9 @@ func ReadClipboard() (byte, []byte, error) {
 	}
 
 	// Linux Wayland: wl-paste
+	if isLinuxWayland() && !hasCmd("wl-paste") {
+		bootstrap.EnsureWaylandClipboardTools(context.Background())
+	}
 	if isLinuxWayland() && hasCmd("wl-paste") {
 		typesCmd := exec.Command("wl-paste", "--list-types")
 		typesCmd.Env = linuxCmdEnv()
@@ -167,19 +173,32 @@ func setUnixClipboardFiles(paths []string) error {
 		return errors.New("การคัดลอกไฟล์ผ่านคลิปบอร์ดยังไม่รองรับบนระบบนี้")
 	}
 	uris := strings.Join(fileURIs(paths), "\r\n") + "\r\n"
-	if isLinuxWayland() && hasCmd("wl-copy") {
-		// wl-copy offers one type. GNOME Files and the GNOME desktop icons paste
-		// x-special/gnome-copied-files ("copy", then one URI per line, no empty line at the
-		// end); KDE's Dolphin takes text/uri-list.
-		typ, data := "x-special/gnome-copied-files", "copy\n"+strings.Join(fileURIs(paths), "\n")
-		if kdeDesktopRunning() {
-			typ, data = "text/uri-list", uris
+	// GNOME Files and the GNOME desktop icons paste x-special/gnome-copied-files ("copy", then
+	// one URI per line, no empty line at the end); KDE's Dolphin and others take text/uri-list.
+	gnome := "copy\n" + strings.Join(fileURIs(paths), "\n")
+	if isLinuxWayland() {
+		// GNOME: through Mutter's remote-desktop clipboard, with every type at once.
+		if setWaylandSelection(map[string][]byte{
+			"x-special/gnome-copied-files": []byte(gnome),
+			"text/uri-list":                []byte(uris),
+			"text/plain;charset=utf-8":     []byte(strings.Join(paths, "\n")),
+		}) {
+			return nil
 		}
-		cmd := exec.Command("wl-copy", "--type", typ)
-		cmd.Env = linuxCmdEnv()
-		applyLinuxUserCred(cmd)
-		cmd.Stdin = strings.NewReader(data)
-		return cmd.Start()
+		if hasCmd("wl-copy") {
+			// wl-copy offers one type.
+			typ, data := "x-special/gnome-copied-files", gnome
+			if kdeDesktopRunning() {
+				typ, data = "text/uri-list", uris
+			}
+			cmd := exec.Command("wl-copy", "--type", typ)
+			cmd.Env = linuxCmdEnv()
+			applyLinuxUserCred(cmd)
+			cmd.Stdin = strings.NewReader(data)
+			return cmd.Start()
+		}
+		// Installed only when a Wayland session existed when APN started: ask again now.
+		bootstrap.EnsureWaylandClipboardTools(context.Background())
 	}
 	if err := x11WriteClipboardFiles(paths); err == nil {
 		return nil
@@ -221,6 +240,9 @@ func setUnixClipboard(isImage bool, data []byte) error {
 	}
 
 	// Linux: wl-copy (Wayland) -> pure-Go native X11 CLIPBOARD (zero deps!) -> xclip -> xsel
+	if isLinuxWayland() && !hasCmd("wl-copy") {
+		bootstrap.EnsureWaylandClipboardTools(context.Background())
+	}
 	if isLinuxWayland() && hasCmd("wl-copy") {
 		args := []string{}
 		if isImage {

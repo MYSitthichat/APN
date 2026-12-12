@@ -7297,7 +7297,9 @@
           showScreenXfer('📂 กำลังวางไฟล์ตรงที่ปล่อย...', { pct: 100 });
           const r = await api('/api/peer/files/dropfiles', { method: 'POST', body: JSON.stringify({ peer_id: peerId, x: pt.x, y: pt.y, paths: top }) });
           if (r.target === 'fallback') {
-            showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ Downloads ของเครื่องปลายทางแล้ว`, { stats: 'ตรงที่ปล่อยไม่รับไฟล์ ไฟล์อยู่ในคลิปบอร์ดเครื่องนั้นด้วย: คลิกในโปรแกรมหรือโฟลเดอร์ที่ต้องการ แล้วกด Ctrl+V' });
+            showScreenXfer(`✓ ส่ง ${count} ไฟล์ไปที่ Downloads ของเครื่องปลายทางแล้ว`, {
+              stats: `${r.error ? 'วางตรงที่ปล่อยไม่ได้: ' + r.error + ' · ' : 'ตรงที่ปล่อยไม่รับไฟล์ '}ไฟล์อยู่ในคลิปบอร์ดเครื่องนั้นด้วย: คลิกในโปรแกรมหรือโฟลเดอร์ที่ต้องการ แล้วกด Ctrl+V`
+            });
           } else {
             showScreenXfer(`✓ วาง ${count} ไฟล์ตรงที่ปล่อยแล้ว`, {});
             setTimeout(() => {

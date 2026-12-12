@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,12 +91,14 @@ type waylandReady struct {
 
 // waylandInputMsg is one input event from APN to the helper.
 type waylandInputMsg struct {
-	T    string  `json:"t"` // move, button, axis, key, keysym
+	T    string  `json:"t"` // move, button, axis, key, keysym, clip
 	X    float64 `json:"x,omitempty"`
 	Y    float64 `json:"y,omitempty"`
 	Code uint32  `json:"c,omitempty"`
 	Down bool    `json:"d,omitempty"`
 	N    int32   `json:"n,omitempty"`
+	// Clip ("clip"): what to put on the clipboard, by MIME type.
+	Clip map[string][]byte `json:"clip,omitempty"`
 }
 
 // ---- helper process (runs as the desktop user) ----
@@ -108,6 +111,13 @@ type mutterSession struct {
 	w, h       int
 	virtual    bool
 	closedSigs chan *dbus.Signal
+
+	// The clipboard through Mutter's remote-desktop session, as GNOME's own Remote Desktop
+	// does it: the session offers MIME types and Mutter asks for the data when an app pastes.
+	// Unlike wl-copy this needs no focus and offers several types at once.
+	clipMu    sync.Mutex
+	clipOn    bool
+	clipOffer map[string][]byte
 }
 
 func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
@@ -155,6 +165,7 @@ func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
 		return nil, err
 	}
 	_ = conn.AddMatchSignal(dbus.WithMatchObjectPath(rdPath), dbus.WithMatchInterface(mutterRDSession), dbus.WithMatchMember("Closed"))
+	_ = conn.AddMatchSignal(dbus.WithMatchObjectPath(rdPath), dbus.WithMatchInterface(mutterRDSession), dbus.WithMatchMember("SelectionTransfer"))
 	if err := rd.Call(mutterRDSession+".Start", 0).Err; err != nil {
 		return nil, fmt.Errorf("Mutter RemoteDesktop.Session.Start: %w", err)
 	}
@@ -233,8 +244,61 @@ func (s *mutterSession) apply(m waylandInputMsg) error {
 		return call("NotifyKeyboardKeycode", m.Code, m.Down)
 	case "keysym":
 		return call("NotifyKeyboardKeysym", m.Code, m.Down)
+	case "clip":
+		return s.setSelection(m.Clip)
 	}
 	return nil
+}
+
+// setSelection makes the session own the clipboard with these MIME types (EnableClipboard first,
+// once per session).
+func (s *mutterSession) setSelection(offer map[string][]byte) error {
+	if len(offer) == 0 {
+		return nil
+	}
+	mimes := make([]string, 0, len(offer))
+	for m := range offer {
+		mimes = append(mimes, m)
+	}
+	sort.Strings(mimes)
+	s.clipMu.Lock()
+	defer s.clipMu.Unlock()
+	if !s.clipOn {
+		if err := s.rd.Call(mutterRDSession+".EnableClipboard", 0, map[string]dbus.Variant{}).Err; err != nil {
+			return fmt.Errorf("Mutter EnableClipboard: %w", err)
+		}
+		s.clipOn = true
+	}
+	s.clipOffer = offer
+	if err := s.rd.Call(mutterRDSession+".SetSelection", 0, map[string]dbus.Variant{"mime-types": dbus.MakeVariant(mimes)}).Err; err != nil {
+		return fmt.Errorf("Mutter SetSelection: %w", err)
+	}
+	return nil
+}
+
+// transferSelection answers Mutter's SelectionTransfer: an app pastes, so the offered data for
+// mime is written into the pipe Mutter hands out.
+func (s *mutterSession) transferSelection(mime string, serial uint32) {
+	done := func(ok bool) { _ = s.rd.Call(mutterRDSession+".SelectionWriteDone", 0, serial, ok).Err }
+	s.clipMu.Lock()
+	data, ok := s.clipOffer[mime]
+	s.clipMu.Unlock()
+	if !ok {
+		done(false)
+		return
+	}
+	var fd dbus.UnixFD
+	if err := s.rd.Call(mutterRDSession+".SelectionWrite", 0, serial).Store(&fd); err != nil {
+		fmt.Fprintln(os.Stderr, "clipboard:", err)
+		done(false)
+		return
+	}
+	f := os.NewFile(uintptr(fd), "selection")
+	_, err := f.Write(data)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	done(err == nil)
 }
 
 // RunWaylandCastHelper is "apn wayland-cast": it must run as the desktop user, with that
@@ -261,16 +325,25 @@ func RunWaylandCastHelper() error {
 	var stopping atomic.Bool
 	go func() {
 		for sig := range s.closedSigs {
-			if sig.Name == mutterRDSession+".Closed" {
+			switch sig.Name {
+			case mutterRDSession + ".Closed":
 				if stopping.Load() {
 					os.Exit(0)
 				}
 				fmt.Fprintln(os.Stderr, "Mutter closed the remote desktop session")
 				os.Exit(3)
+			case mutterRDSession + ".SelectionTransfer":
+				if len(sig.Body) >= 2 {
+					mime, _ := sig.Body[0].(string)
+					serial, _ := sig.Body[1].(uint32)
+					go s.transferSelection(mime, serial)
+				}
 			}
 		}
 	}()
 	sc := bufio.NewScanner(os.Stdin)
+	// A clipboard offer (files, an image) is one line and may be large.
+	sc.Buffer(make([]byte, 64*1024), 64<<20)
 	for sc.Scan() {
 		var m waylandInputMsg
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
@@ -770,6 +843,15 @@ func waylandCaptureError() string {
 	wlCast.mu.Lock()
 	defer wlCast.mu.Unlock()
 	return wlCast.failErr
+}
+
+// setWaylandSelection puts offer (data by MIME type) on a GNOME Wayland clipboard through the
+// running Mutter helper. false when there is none (another desktop, or no viewer right now).
+func setWaylandSelection(offer map[string][]byte) bool {
+	if !waylandCaptureActive() {
+		return false
+	}
+	return sendWaylandInput(waylandInputMsg{T: "clip", Clip: offer}) == nil
 }
 
 func sendWaylandInput(m waylandInputMsg) error {
