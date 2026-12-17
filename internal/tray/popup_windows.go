@@ -3,6 +3,7 @@
 package tray
 
 import (
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"relayvpn/internal/actas"
 )
 
 var (
@@ -165,6 +168,14 @@ func launchAsSessionUser(url string) {
 	for _, bin := range browserCandidates(env) {
 		if _, err := os.Stat(bin); err != nil {
 			continue
+		}
+		if isEdgeBinary(bin) {
+			// Written as the signed-in user, never as SYSTEM: the profile folder is the user's to
+			// control, and a junction planted there must not turn this into a SYSTEM file write.
+			prof, hosts := appProfileDir(env), appWindowHosts(url)
+			if err := actas.AsToken(tok, func() error { return allowScarewareHosts(prof, hosts) }); err != nil {
+				slog.Warn("could not exempt APN from Edge's scareware blocker", "err", err)
+			}
 		}
 		cmd := exec.Command(bin, appWindowArgs(url, env)...)
 		cmd.Env = envList

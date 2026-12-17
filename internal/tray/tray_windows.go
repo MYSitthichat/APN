@@ -3,6 +3,7 @@
 package tray
 
 import (
+	"log/slog"
 	"os"
 	"os/exec"
 	"runtime"
@@ -174,6 +175,11 @@ func OpenAppWindow(url string) {
 	for _, bin := range browserCandidates(os.Getenv) {
 		if bin != "" {
 			if _, err := os.Stat(bin); err == nil {
+				if isEdgeBinary(bin) {
+					if err := allowScarewareHosts(appProfileDir(os.Getenv), appWindowHosts(url)); err != nil {
+						slog.Warn("could not exempt APN from Edge's scareware blocker", "err", err)
+					}
+				}
 				cmd := exec.Command(bin, appWindowArgs(url, os.Getenv)...)
 				if err := cmd.Start(); err == nil {
 					return

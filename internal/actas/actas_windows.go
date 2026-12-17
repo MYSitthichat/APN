@@ -120,6 +120,12 @@ func (u *User) do(fn func() error) error {
 		return err
 	}
 	defer tok.Close()
+	return AsToken(tok, fn)
+}
+
+// AsToken runs fn on a dedicated OS thread impersonating tok, so files fn touches are opened
+// with that user's rights instead of SYSTEM's. The caller keeps ownership of tok.
+func AsToken(tok windows.Token, fn func() error) error {
 	enter := func() error {
 		if r, _, e := procImpersonateLoggedOnUser.Call(uintptr(tok)); r == 0 {
 			if e == nil {
