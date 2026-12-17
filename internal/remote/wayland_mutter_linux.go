@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"sort"
@@ -84,6 +85,8 @@ type waylandReady struct {
 	Node   uint32 `json:"node"`
 	Width  int    `json:"width"`
 	Height int    `json:"height"`
+	// Scale: stream pixels per logical pixel (GNOME display scaling); 0 from an older helper.
+	Scale float64 `json:"scale,omitempty"`
 	// Virtual: the machine has no monitor and Mutter made a virtual one for this session.
 	Virtual bool   `json:"virtual,omitempty"`
 	Error   string `json:"error,omitempty"`
@@ -109,6 +112,7 @@ type mutterSession struct {
 	stream     dbus.ObjectPath
 	node       uint32
 	w, h       int
+	scale      float64 // stream pixels per logical pixel (wayland_scale.go)
 	virtual    bool
 	closedSigs chan *dbus.Signal
 
@@ -184,35 +188,64 @@ func startMutterSession(conn *dbus.Conn) (*mutterSession, error) {
 			return nil, errors.New("Mutter did not announce the PipeWire stream within 6 s")
 		}
 	}
-	s.w, s.h = mutterStreamSize(conn.Object(mutterSCName, streamPath))
-	if virtual && (s.w <= 0 || s.h <= 0) {
-		// A virtual monitor gets its size from the reader's format; this is the size APN asks for.
-		s.w, s.h = virtualMonitorW, virtualMonitorH
+	var output string
+	s.w, s.h, output = mutterStreamSize(conn.Object(mutterSCName, streamPath))
+	s.scale = 1
+	if virtual {
+		if s.w <= 0 || s.h <= 0 {
+			// A virtual monitor gets its size from the reader's format; this is the size APN asks for.
+			s.w, s.h = virtualMonitorW, virtualMonitorH
+		}
+	} else {
+		s.scale = mutterPixelScale(conn, output)
 	}
 	s.primeInputDevices()
 	return s, nil
 }
 
-// mutterStreamSize reads the stream's "size" parameter (logical pixels of the recorded monitor).
-func mutterStreamSize(obj dbus.BusObject) (int, int) {
+// mutterStreamSize reads the stream's "size" parameter (logical pixels of the recorded monitor)
+// and "output-name" (its connector, e.g. "DP-1").
+func mutterStreamSize(obj dbus.BusObject) (int, int, string) {
 	v, err := obj.GetProperty(mutterSCStream + ".Parameters")
 	if err != nil {
-		return 0, 0
+		return 0, 0, ""
 	}
 	params, ok := v.Value().(map[string]dbus.Variant)
 	if !ok {
-		return 0, 0
+		return 0, 0, ""
+	}
+	output := ""
+	if o, ok := params["output-name"]; ok {
+		output, _ = o.Value().(string)
 	}
 	size, ok := params["size"]
 	if !ok {
-		return 0, 0
+		return 0, 0, output
 	}
 	if pair, ok := size.Value().([]interface{}); ok && len(pair) == 2 {
 		w, _ := pair[0].(int32)
 		h, _ := pair[1].(int32)
-		return int(w), int(h)
+		return int(w), int(h), output
 	}
-	return 0, 0
+	return 0, 0, output
+}
+
+// mutterPixelScale asks Mutter's DisplayConfig how many stream pixels one logical pixel of the
+// recorded monitor is (see wayland_scale.go). 1 when it cannot tell.
+func mutterPixelScale(conn *dbus.Conn, connector string) float64 {
+	var (
+		serial   uint32
+		monitors interface{} // not needed; untyped so a format change there cannot break the call
+		logical  []dcLogicalMonitor
+		props    map[string]dbus.Variant
+	)
+	call := conn.Object("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig").
+		Call("org.gnome.Mutter.DisplayConfig.GetCurrentState", 0)
+	if err := call.Store(&serial, &monitors, &logical, &props); err != nil {
+		fmt.Fprintln(os.Stderr, "DisplayConfig.GetCurrentState:", err)
+		return 1
+	}
+	return streamPixelScale(logical, layoutModeOf(props), connector)
 }
 
 // primeInputDevices makes Mutter create its virtual pointer and keyboard now. Mutter creates each
@@ -235,7 +268,9 @@ func (s *mutterSession) apply(m waylandInputMsg) error {
 	}
 	switch m.T {
 	case "move":
-		return call("NotifyPointerMotionAbsolute", string(s.stream), m.X, m.Y)
+		// APN sends logical pixels; with display scaling Mutter reads stream pixels.
+		x, y := streamPointer(m.X, m.Y, s.scale)
+		return call("NotifyPointerMotionAbsolute", string(s.stream), x, y)
 	case "button":
 		return call("NotifyPointerButton", int32(m.Code), m.Down)
 	case "axis":
@@ -319,7 +354,7 @@ func RunWaylandCastHelper() error {
 	if err != nil {
 		return fail(err)
 	}
-	if err := out.Encode(waylandReady{Node: s.node, Width: s.w, Height: s.h, Virtual: s.virtual}); err != nil {
+	if err := out.Encode(waylandReady{Node: s.node, Width: s.w, Height: s.h, Scale: s.scale, Virtual: s.virtual}); err != nil {
 		return err
 	}
 	var stopping atomic.Bool
@@ -697,21 +732,92 @@ func captureWaylandFrame() (*image.RGBA, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	r, cleanup, err := startPipeWireReader(ctx, gst, w, h)
+	buf, err := readWaylandFrame(ctx, gst, w, h)
 	if err != nil {
 		return nil, err
-	}
-	defer cleanup()
-	defer r.Close()
-	buf := make([]byte, w*h*4)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, fmt.Errorf("read screen cast frame: %w", err)
 	}
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for i := 0; i+3 < len(buf); i += 4 { // BGRx -> RGBA
 		img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = buf[i+2], buf[i+1], buf[i], 0xff
 	}
 	return img, nil
+}
+
+// readWaylandFrame reads one w x h BGRx frame of the screen cast through GStreamer. Its error
+// says what GStreamer reported, so a viewer sees why GNOME's picture does not arrive.
+func readWaylandFrame(ctx context.Context, gst string, w, h int) ([]byte, error) {
+	var gstErr bytes.Buffer
+	r, cleanup, err := startPipeWireReader(ctx, gst, w, h, &limitedWriter{w: &gstErr, n: 2048})
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]byte, w*h*4)
+	_, err = io.ReadFull(r, buf)
+	r.Close()
+	cleanup()
+	if err != nil {
+		return nil, fmt.Errorf("GNOME ไม่ส่งภาพ %dx%d มา%s", w, h, gstDetail(gstErr.String()))
+	}
+	return buf, nil
+}
+
+// gstDetail is GStreamer's error output shortened for the viewer ("" when it said nothing).
+func gstDetail(stderr string) string {
+	var lines []string
+	for _, l := range strings.Split(stderr, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" || strings.HasPrefix(l, "Setting pipeline") || strings.HasPrefix(l, "Pipeline is") {
+			continue
+		}
+		lines = append(lines, l)
+		if len(lines) == 3 {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	s := strings.Join(lines, " / ")
+	if len(s) > 400 {
+		s = s[:400] + "…"
+	}
+	return " (GStreamer: " + s + ")"
+}
+
+// probeWaylandSource checks that the screen cast delivers frames at w x h, the size the video
+// candidates read. It runs when the first Wayland candidate got no frame: when GNOME sends nothing,
+// every encoder would wait its full startup time in turn and the viewer would give up before
+// hearing why. With display scaling it also tries the monitor's real pixel size and says whether
+// that works, which tells which fix a host needs.
+func probeWaylandSource(ctx context.Context, w, h int) error {
+	gst, ok := waylandToolsReady()
+	if !ok {
+		return errors.New(waylandToolsMissingMsg)
+	}
+	ready, _, ok := ensureWaylandCast()
+	if !ok {
+		return fmt.Errorf("จับภาพ Wayland ไม่ได้: %s", waylandCaptureError())
+	}
+	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	_, err := readWaylandFrame(pctx, gst, w, h)
+	cancel()
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if ready.Scale > 1.01 {
+		nw, nh := int(math.Round(float64(w)*ready.Scale)), int(math.Round(float64(h)*ready.Scale))
+		msg += fmt.Sprintf(" · ขยายจอ %d%%", int(math.Round(ready.Scale*100)))
+		nctx, ncancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		_, nerr := readWaylandFrame(nctx, gst, nw&^1, nh&^1)
+		ncancel()
+		if nerr == nil {
+			msg += fmt.Sprintf(" · ที่ขนาดจริง %dx%d ได้ภาพ", nw&^1, nh&^1)
+		} else {
+			msg += fmt.Sprintf(" · ที่ขนาดจริง %dx%d ก็ไม่ได้ภาพ", nw&^1, nh&^1)
+		}
+	}
+	return errors.New(msg)
 }
 
 // waylandToolsMissingMsg tells the viewer which packages a Wayland host lacks.
@@ -980,7 +1086,10 @@ func waylandCaptureSource(srcW, srcH, fps int) (*candidateSource, []string, bool
 	src := &candidateSource{
 		name: "Wayland",
 		start: func(ctx context.Context) (*os.File, func(), error) {
-			return startPipeWireReader(ctx, gst, srcW, srcH)
+			return startPipeWireReader(ctx, gst, srcW, srcH, nil)
+		},
+		probe: func(ctx context.Context) error {
+			return probeWaylandSource(ctx, srcW, srcH)
 		},
 	}
 	return src, args, true
@@ -1041,8 +1150,12 @@ func gstreamerPipeWire() (string, bool) {
 }
 
 // startPipeWireReader starts gst-launch-1.0 reading the helper's PipeWire node and returns the
-// read end of a pipe carrying raw BGRx frames of exactly w x h. cleanup stops GStreamer.
-func startPipeWireReader(ctx context.Context, gst string, w, h int) (*os.File, func(), error) {
+// read end of a pipe carrying raw BGRx frames of exactly w x h. cleanup stops GStreamer. errOut
+// gets GStreamer's error output (nil: discarded).
+func startPipeWireReader(ctx context.Context, gst string, w, h int, errOut io.Writer) (*os.File, func(), error) {
+	if errOut == nil {
+		errOut = io.Discard
+	}
 	ready, s, ok := ensureWaylandCast()
 	if !ok {
 		return nil, nil, errors.New("Wayland screen cast is not available")
@@ -1062,7 +1175,7 @@ func startPipeWireReader(ctx context.Context, gst string, w, h int) (*os.File, f
 	cmd.Dir = "/"
 	asSessionUser(cmd, s)
 	cmd.Stdout = wpipe
-	cmd.Stderr = io.Discard
+	cmd.Stderr = errOut
 	if err := cmd.Start(); err != nil {
 		r.Close()
 		wpipe.Close()

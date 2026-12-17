@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -574,9 +575,17 @@ func streamVideoFFmpeg(
 	upgradeRes := make(chan upgradeResult, 1)
 	upgradeProbing := false
 
+	// A capture source (GNOME Wayland's screen cast) that delivers no frames is checked once and,
+	// when dead, skips its remaining candidates with the reason up front (sourceVerdict).
+	sourceChecked := map[*candidateSource]bool{}
+	sourceDead := map[*candidateSource]bool{}
+
 	for i := 0; i < len(candidates); i++ {
 		cand := candidates[i]
 		if cand.tier != "" && skipTier[cand.tier] {
+			continue
+		}
+		if cand.source != nil && sourceDead[cand.source] {
 			continue
 		}
 		lastEnc = cand.name
@@ -626,6 +635,16 @@ func streamVideoFFmpeg(
 			}
 			fails = append(fails, videoFailure{tier: cand.tier, name: cand.name, capture: cand.tier != "GDI",
 				reason: "เริ่มไม่ทันใน 2.6 วินาที (GPU หรือการจับภาพไม่ตอบสนอง)"})
+			if f, dead := sourceVerdict(ctx, cand.source, sourceChecked); dead {
+				sourceDead[cand.source] = true
+				fails = append([]videoFailure{f}, fails...)
+				// Tell the viewer now, as an alert (it hides H.264 notices): it may already have
+				// switched to tiles on its own timer, and then the fallback notice carrying this
+				// reason is never set.
+				if msg, err := json.Marshal(map[string]string{"alert": "⚠ " + f.reason}); err == nil {
+					_ = sendFrame(protocol.FrameTypeInfo, msg)
+				}
+			}
 			continue
 		case pr := <-probeCh:
 			probeTimer.Stop()
@@ -931,6 +950,19 @@ func streamVideoFFmpeg(
 	return lastEnc, lastErr
 }
 
+// sourceVerdict runs a candidate source's probe the first time one of its candidates times out.
+// dead=true means the source itself sends nothing; f then carries the reason for the viewer.
+func sourceVerdict(ctx context.Context, src *candidateSource, checked map[*candidateSource]bool) (f videoFailure, dead bool) {
+	if src == nil || src.probe == nil || checked[src] || ctx.Err() != nil {
+		return videoFailure{}, false
+	}
+	checked[src] = true
+	if err := src.probe(ctx); err != nil && ctx.Err() == nil {
+		return videoFailure{name: src.name, reason: "จับภาพไม่ได้: " + err.Error(), capture: true}, true
+	}
+	return videoFailure{}, false
+}
+
 // mainFailure picks the failure that explains best why no encoder works: a driver too old for
 // NVENC (the user can fix that), else the first, i.e. most preferred, encoder's failure.
 func mainFailure(fails []videoFailure) (videoFailure, bool) {
@@ -961,6 +993,9 @@ type encoderCandidate struct {
 type candidateSource struct {
 	name  string
 	start func(ctx context.Context) (*os.File, func(), error)
+	// probe, when set, checks that the source delivers frames at all. It runs once when a
+	// candidate with this source gets no first frame; a failure skips every candidate using it.
+	probe func(ctx context.Context) error
 }
 
 // startCandidate launches one candidate's FFmpeg with stdout piped and stderr to errOut. Call
@@ -1090,7 +1125,10 @@ func videoEncoderCandidates(codec string, fps, srcW, srcH, outW, outH, quality i
 		nvRCHEVC = []string{"-rc", "vbr", "-cq", nvCQ, "-b:v", hevcBitrate, "-maxrate", nvPeakHEVC, "-bufsize", nvPeakHEVC}
 	}
 
-	needScale := outW != (srcW&^1) || outH != (srcH&^1)
+	// An odd source size needs the scale filter too: outW/outH are even, and without scaling the
+	// encoder got the odd picture and refused it (x264 and NVENC need even 4:2:0 sizes). GNOME's
+	// fractional scaling can give an odd logical size.
+	needScale := outW != srcW || outH != srcH
 	nv12Filter := "format=nv12"
 	yuvFilter := "format=yuv420p"
 	if needScale {
